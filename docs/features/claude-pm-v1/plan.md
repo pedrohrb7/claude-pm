@@ -3,25 +3,28 @@
 - **Date:** 2026-12-15
 - **Status:** Approved
 - **Spec:** [spec.md](spec.md)
+- **Revisão:** 2026-12-15 - o macOS saiu da v1 e fica para uma versão futura (ver Context e Scope). O plano estava `Approved` e voltou para `Draft` porque o escopo mudou. Regras alteradas: 42, 64, 65 e 66. Regra nova: 68, que aceita só `Linux` e recusa o macOS e qualquer outro sistema.
 
 ## Goal
 
-Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) instala o `claude-pm` com um comando no macOS, Linux ou WSL e passa a rodar cada conta isolada, inclusive ao mesmo tempo em terminais diferentes, sem nunca cair na conta errada por engano e sem que o `claude-pm` toque em tokens.
+Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) instala o `claude-pm` com um comando no Linux ou no WSL e passa a rodar cada conta isolada, inclusive ao mesmo tempo em terminais diferentes, sem nunca cair na conta errada por engano e sem que o `claude-pm` toque em tokens.
 
 **Critérios de sucesso:**
 
-1. Uma instalação limpa pelo one-liner, no macOS e no Linux, deixa `claude-pm --version` funcionando, com o sha256 conferido e sem editar nenhum arquivo de configuração do shell.
-2. Duas contas logadas ao mesmo tempo, em terminais diferentes, no Linux e num Mac real (verificação manual antes da release): `claude-pm list` mostra os dois e-mails, e `~/.claude` e `~/.claude.json` ficam idênticos ao estado de antes.
-3. A suíte de testes passa no Linux (bash 5) e no macOS (bash 3.2 do sistema, ferramentas BSD). O `shellcheck -S warning` passa no CLI, no `install.sh` e nos testes.
+1. Uma instalação limpa pelo one-liner, no Linux e no WSL, deixa `claude-pm --version` funcionando, com o sha256 conferido e sem editar nenhum arquivo de configuração do shell.
+2. Duas contas logadas ao mesmo tempo, em terminais diferentes, no Linux (verificação manual antes da release, repetida no WSL): `claude-pm list` mostra os dois e-mails, cada conta tem o seu próprio `.credentials.json`, e `~/.claude` e `~/.claude.json` ficam idênticos ao estado de antes.
+3. A suíte de testes passa no CI do Linux duas vezes: com o bash do runner e com o bash 3.2 da imagem Docker oficial `bash:3.2`. O `shellcheck -S warning` passa no CLI, no `install.sh` e nos testes.
 4. Nenhum caminho testado inicia o `claude` numa conta diferente da pedida: todo nome de conta inexistente (atalho, `run`, pin, `CLAUDE_PM_ACCOUNT`, conta padrão) sai com erro sem executar o `claude`.
 5. Com `curl` e `wget` fora do `PATH`, todos os comandos funcionam, exceto `update`.
 6. `claude-pm run` adiciona menos de 100 ms antes de executar o `claude`, medido na verificação manual. Com a função `claude` ligada, toda chamada passa por ele.
+7. Fora do Linux, o CLI (qualquer comando) e o `install.sh` saem com erro sem criar, baixar ou executar nada: no macOS, com a mensagem de que o macOS ainda não é suportado; em qualquer outro sistema, com a mensagem genérica de sistema não suportado (regra 68).
 
 ## Context
 
 - O `claude-pm` nasceu como ferramenta pessoal dentro de um repositório de dotfiles (o `SPEC.md` na raiz deste repositório, só para Linux, com dados em `~/.claude-pm` e sem publicação). Ele já foi removido de lá, e agora vira um projeto próprio e público em `github.com/pedrohrb7/claude-pm`. O `SPEC.md` é histórico: onde ele conflita com o `PRD.md` ou com este plano, valem o `PRD.md` e este plano. Ele será removido da raiz quando a `spec.md` da v1 for aprovada (regra 67).
 - Ter um diretório de configuração por conta, via `CLAUDE_CONFIG_DIR`, é o jeito documentado de manter várias contas logadas ([Authentication - Log in with multiple accounts](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts)).
-- No macOS, o Claude Code associa o item do Keychain ao `CLAUDE_CONFIG_DIR`. Quando o Keychain recusa a gravação (por exemplo, bloqueado numa sessão SSH), o `.credentials.json` de fallback vai para dentro desse diretório. Isso torna o suporte ao Mac viável sem que o `claude-pm` toque no Keychain ([Authentication - Credential management](https://code.claude.com/docs/en/authentication#credential-management)).
+- No Linux (e no WSL, que se comporta como Linux), o Claude Code guarda o login em `.credentials.json`, com modo 0600, dentro do `CLAUDE_CONFIG_DIR` quando ele está definido. Por isso cada conta tem as suas credenciais dentro do próprio diretório, sem que o `claude-pm` toque nelas ([Authentication - Credential management](https://code.claude.com/docs/en/authentication#credential-management)).
+- Em 2026-12-15, o usuário decidiu tirar o macOS da v1. Ele vem numa versão futura (ver a nota no Scope). A v1 continua compatível com o bash 3.2, testado no CI do Linux com a imagem `bash:3.2`, e evita extensões GNU quando há alternativa POSIX simples, para facilitar essa versão.
 - Este plano segue as decisões de produto do `PRD.md` e as respostas da sessão de 2026-12-15:
   - formato do `config`;
   - nome do pin;
@@ -32,13 +35,14 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
   - licença MIT;
   - nenhuma migração do `~/.claude-pm`;
   - lista fixa do `share`;
-  - e, depois do primeiro rascunho deste plano: `CLAUDE_CONFIG_DIR` externo substituído com aviso, provedores de nuvem e `ANTHROPIC_PROFILE` no aviso de credencial, executável em symlink, releases por GitHub Actions, `--purge -y`, aviso do `claude` do Windows no WSL e a remoção do `SPEC.md` antigo.
+  - e, depois do primeiro rascunho deste plano: `CLAUDE_CONFIG_DIR` externo substituído com aviso, provedores de nuvem e `ANTHROPIC_PROFILE` no aviso de credencial, executável em symlink, releases por GitHub Actions, `--purge -y`, aviso do `claude` do Windows no WSL e a remoção do `SPEC.md` antigo;
+  - e, depois da aprovação, a retirada do macOS da v1 (regras 42, 64, 65, 66 e 68).
 
 ## Scope
 
 **In scope:**
 
-- O CLI `claude-pm`: um único script bash, compatível com o bash 3.2 e as ferramentas BSD. Comandos:
+- O CLI `claude-pm`: um único script bash, compatível com o bash 3.2, para Linux e WSL, que recusa rodar em qualquer outro sistema, inclusive o macOS (regra 68). Comandos:
   - `run` e o atalho `claude-pm <conta>`;
   - `add`, `adopt`, `login`, `logout`, `status`;
   - `list`/`ls`, `use`, `pin`/`unpin`, `which`/`current`;
@@ -48,15 +52,16 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 - Configuração em `${XDG_CONFIG_HOME:-~/.config}/claude-pm/config` e contas em `${XDG_DATA_HOME:-~/.local/share}/claude-pm/accounts/`.
 - Integração opt-in com bash, zsh e fish: autocompletar e a função `claude`, as duas via `claude-pm init <shell>`.
 - O `install.sh`, as releases com tag no GitHub (o executável e o seu `.sha256`) e o `update` com troca atômica.
-- O workflow de CI no GitHub Actions: roda os testes no Linux e no macOS (bash 3.2) e, num push de tag, publica a release.
+- O workflow de CI no GitHub Actions: roda os testes no Linux, com o bash do runner e com a imagem `bash:3.2`, e, num push de tag, publica a release.
 - A remoção do `SPEC.md` antigo da raiz, depois que a `spec.md` da v1 for aprovada.
 - O README público em inglês, a licença MIT e a ajuda do CLI em inglês.
-- Testes automatizados no Linux e no macOS. Verificação manual num Mac real antes da primeira release.
+- Testes automatizados no Linux. Verificação manual no Linux e no WSL antes da primeira release.
 
 **Out of scope:**
 
 - Seletor interativo (`claude-pm pick`).
-- Windows nativo. O WSL é suportado e se comporta como Linux.
+- macOS: fora da v1, previsto para uma versão futura. Na v1, o CLI e o `install.sh` só recusam rodar nele (regra 68).
+- Windows nativo (MSYS/Git Bash, Cygwin). O CLI e o `install.sh` recusam rodar nele (regra 68). O WSL é suportado e se comporta como Linux.
 - Distribuição por npm, Homebrew ou qualquer outro gerenciador de pacotes.
 - Verificação automática de atualização ou qualquer acesso à rede fora do `update` e do `install.sh`.
 - Migração de dados: nem do `~/.claude`, nem das contas da versão antiga em `~/.claude-pm`. O `doctor` só sugere `adopt`.
@@ -64,6 +69,18 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 - Separar por conta os logins "keyless" do Claude Console e os perfis Anthropic (`~/.config/anthropic`): eles ficam fora do diretório de configuração. Isso será documentado como limitação.
 - Lista configurável do `share`, chaves de `config` além de `default` e a variável `CLAUDE_PM_HOME`.
 - Telemetria de qualquer tipo.
+
+**Nota para a versão futura do macOS (não é regra da v1):**
+
+- No macOS, o Claude Code guarda o login no Keychain e associa o item ao `CLAUDE_CONFIG_DIR`, então outra conta lê outro item. Quando o Keychain recusa a gravação (por exemplo, bloqueado numa sessão SSH), o `.credentials.json` de fallback vai para dentro desse diretório. Isso torna o suporte ao Mac viável sem que o `claude-pm` toque no Keychain ([Authentication - Credential management](https://code.claude.com/docs/en/authentication#credential-management)).
+- O que essa versão vai precisar, a partir do rascunho aprovado antes desta revisão:
+  - o bash 3.2 do sistema e as ferramentas BSD, com `shasum -a 256` no lugar do `sha256sum`;
+  - um runner macOS no CI, rodando a suíte com o `/bin/bash` do sistema;
+  - verificação manual num Mac real: duas contas logadas ao mesmo tempo, com itens distintos no Keychain, e o `remove` apagando o item da conta;
+  - o aviso de que o item do Keychain pode ficar quando `remove` ou `uninstall --purge` rodam sem o `claude`;
+  - o caso do Keychain bloqueado (sessão SSH): o login segue e o fallback fica no diretório da conta;
+  - no aviso de `PATH` do `install.sh` (regra 55), o rc do bash no Mac é o `~/.bash_profile`;
+  - aceitar também `Darwin` na regra 68, retirando a recusa do macOS.
 
 ## Business rules
 
@@ -176,7 +193,7 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 41. `help`, `-h`, `--help`: ajuda completa em inglês, com exemplos e a ordem de escolha da conta. `--version` imprime `claude-pm <versão>`.
 42. Códigos de saída:
     - 0 = ok;
-    - 1 = erro de execução (conta inexistente, `claude` ausente, falha de rede ou de checksum, sem permissão de escrita);
+    - 1 = erro de execução (conta inexistente, `claude` ausente, falha de rede ou de checksum, sem permissão de escrita, sistema não suportado da regra 68);
     - 2 = erro de uso (argumento inválido, comando desconhecido, nome reservado ou inválido).
 
 ### Integração com o shell (opt-in)
@@ -263,15 +280,21 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 
 ### Portabilidade
 
-64. O CLI roda com o bash 3.2 e as ferramentas BSD do macOS, e também com o bash e as ferramentas GNU do Linux e do WSL.
-    - Em tempo de execução, depende só do `claude`.
-    - O `update` e o `install.sh` dependem também de `curl` ou `wget` e de `sha256sum` ou `shasum`.
+64. O CLI e o `install.sh` rodam no Linux e no WSL, com o bash 3.2 ou mais novo e as ferramentas GNU/coreutils desses sistemas. As ferramentas BSD não são requisito da v1.
+    - Em tempo de execução, o CLI depende só do `claude`.
+    - O `update` e o `install.sh` dependem também de `curl` ou `wget` e do `sha256sum`.
+    - Quando uma extensão GNU tem uma alternativa POSIX simples, o CLI e o `install.sh` usam a forma POSIX, para facilitar a versão futura do macOS.
 
 ### CI e publicação
 
-65. Todo push e pull request roda, no GitHub Actions, a suíte de testes e o `shellcheck` no Linux e no macOS. No macOS, os testes usam o bash 3.2 do sistema.
+65. Todo push e pull request roda, no GitHub Actions, num runner Linux:
+    - a suíte de testes com o bash do runner;
+    - a mesma suíte com o bash 3.2 da imagem Docker oficial `bash:3.2`, com as ferramentas da regra 64 disponíveis;
+    - o `shellcheck`.
+
+    Não há runner macOS na v1.
 66. Um push de tag `vX.Y.Z`:
-    - roda o mesmo conjunto de verificações;
+    - roda o mesmo conjunto de verificações da regra 65, inclusive a suíte com o bash 3.2;
     - só publica a release se todas passarem;
     - publica a release com `claude-pm` e `claude-pm.sha256`;
     - garante que `claude-pm --version` do asset publicado imprime a versão da tag.
@@ -279,13 +302,23 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
     Uma tag cuja versão não bate com a do script falha sem publicar nada.
 67. Quando a `spec.md` da v1 for aprovada, o `SPEC.md` antigo é removido da raiz do repositório (o histórico do git o preserva). Até lá, ele fica como está.
 
+### Plataforma não suportada
+
+68. O CLI e o `install.sh` só rodam quando `uname -s` é `Linux` (o WSL também responde `Linux`). Em qualquer outro sistema, recusam rodar:
+    - a checagem vem antes de qualquer outra ação, em todo comando do CLI, inclusive `help`, `--version`, `update` e `uninstall`;
+    - saem com código 1 e uma mensagem em inglês no stderr:
+      - no macOS (`Darwin`), a mensagem diz que o macOS ainda não é suportado;
+      - em qualquer outro sistema (por exemplo FreeBSD, ou MSYS/Git Bash e Cygwin no Windows nativo), uma mensagem genérica de sistema não suportado, com o nome que o `uname -s` devolveu;
+    - não criam, alteram nem apagam nenhum arquivo ou pasta, não acessam a rede e não chamam o `claude`.
+
 ## Edge cases
 
 | Situação | Comportamento esperado |
 |---|---|
 | `claude` ausente do `PATH` | `run`, `login`, `logout`, `status` e `exec` (quando o comando é o `claude`) saem com 1 e uma mensagem clara. `add`, `use`, `pin`, `list`, `env` e `init` funcionam. `doctor` marca `FAIL`. |
-| `remove` ou `uninstall --purge` sem `claude` | Avisa que o logout não foi feito (no macOS o item do Keychain pode ficar) e segue depois da confirmação. |
-| Keychain bloqueado no macOS (sessão SSH) | O `login` segue normalmente. O Claude Code grava o fallback `.credentials.json` dentro do diretório da conta, então as contas continuam separadas. |
+| `remove` ou `uninstall --purge` sem `claude` | Avisa que o logout não foi feito e segue depois da confirmação. O `.credentials.json` da conta some junto com o diretório. |
+| CLI ou `install.sh` rodando no macOS (`uname -s` = `Darwin`), inclusive um executável copiado à mão | Código 1 com a mensagem de que o macOS ainda não é suportado. Nada é criado, baixado ou executado (regra 68). Para tirar um executável copiado à mão, basta apagar o arquivo. |
+| CLI ou `install.sh` rodando em outro sistema que não Linux (FreeBSD, MSYS/Git Bash ou Cygwin no Windows nativo) | Código 1 com a mensagem genérica de sistema não suportado, com o nome do sistema. Nada é criado, baixado ou executado (regra 68). |
 | Pin, `CLAUDE_PM_ACCOUNT` ou `default` apontando para conta removida | Código 1 com a origem, sem chamar o `claude` (regra 25). |
 | Nome de conta com formato inválido no pin, na variável ou no `config` | Aviso com a localização, a origem é ignorada e a escolha segue para a próxima regra. |
 | Diretório adotado apagado depois | `list` mostra o problema, `doctor` dá `FAIL` (código 1), `run` com essa conta sai com 1 e `remove` apaga só o symlink. |
@@ -343,31 +376,39 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 ### Testes e verificação (nível de produto)
 
 - Suíte sem dependências, com um `claude` falso que registra o ambiente e os argumentos. Roda com `HOME` que tem espaço no nome e nunca chama o `claude` real nem a rede.
+- No CI, a suíte roda no Linux com o bash do runner e, de novo, com o bash 3.2 da imagem `bash:3.2` (regra 65).
 - Cobertura:
-  - cada regra numerada acima;
+  - cada regra numerada acima, inclusive a recusa da regra 68, simulando no Linux outros valores de `uname -s`: `Darwin` (mensagem do macOS) e, por exemplo, `FreeBSD`, `MINGW64_NT-10.0` e `CYGWIN_NT-10.0` (mensagem genérica), sempre sem nada criado, sem rede e sem chamar o `claude`;
   - o `env` avaliado de verdade com `sh`, `bash`, `zsh` e `fish` (quando presentes);
   - o `init` de cada shell passando na checagem de sintaxe do próprio shell.
 - O `update` e o `install.sh` são testados contra uma origem local de releases (sem internet): sucesso, checksum diferente, versão inexistente e "já atualizado".
-- Verificação manual num Mac real antes da primeira release:
+- Verificação manual no Linux antes da primeira release:
   - instalação pelo one-liner;
-  - duas contas logadas ao mesmo tempo, com itens distintos no Keychain;
+  - duas contas logadas ao mesmo tempo, em terminais diferentes, cada uma com o seu `.credentials.json` dentro do próprio diretório;
   - `list` com os dois e-mails;
-  - `~/.claude` intacto;
-  - `remove` fazendo logout;
+  - `~/.claude` e `~/.claude.json` intactos;
+  - `remove` fazendo logout e apagando o diretório da conta;
   - o tempo do `run`.
+- Verificação manual no WSL antes da primeira release:
+  - instalação pelo one-liner;
+  - duas contas logadas ao mesmo tempo, com `list` mostrando os dois e-mails;
+  - `doctor` sem o aviso do `claude` do Windows quando o Claude Code está instalado dentro do WSL.
 
 ## Risks & mitigations
 
 | Risco | Mitigação |
 |---|---|
-| Uma versão futura do Claude Code muda a forma de associar o Keychain ou as credenciais ao `CLAUDE_CONFIG_DIR`. | O comportamento vem da documentação oficial (citada no Context). A verificação manual no Mac entra em cada release, e o README aponta a fonte. |
+| Uma versão futura do Claude Code muda a forma de associar as credenciais ao `CLAUDE_CONFIG_DIR`. | O comportamento vem da documentação oficial (citada no Context). A verificação manual no Linux entra em cada release, e o README aponta a fonte. |
 | O formato do `.claude.json` (`oauthAccount`) muda e o `list` deixa de mostrar o e-mail. | A leitura é tolerante: um campo ausente mostra `(not logged in)` ou `(unknown)`, sem quebrar. O `status` continua usando o `claude auth status`. |
 | A função `claude` muda o comportamento de quem tinha um alias com `CLAUDE_CONFIG_DIR`. | É opt-in (`--wrapper`), há o aviso da regra 27, e `command claude` ignora a função. |
-| A compatibilidade com o bash 3.2 regride sem ninguém perceber. | O CI roda os testes no macOS com o bash do sistema em todo push e PR, e nenhuma release sai sem eles passarem (regras 65 e 66). |
+| A compatibilidade com o bash 3.2 regride sem ninguém perceber. | O CI roda a suíte com a imagem `bash:3.2` em todo push e PR, e nenhuma release sai sem ela passar (regras 65 e 66). |
+| A imagem `bash:3.2` é baseada no Alpine: traz só o bash (em `/usr/local/bin/bash`), e as outras ferramentas são as do BusyBox, não as GNU da regra 64 ([Docker Hub - bash](https://hub.docker.com/_/bash)). A suíte pode falhar por diferença de ferramenta, e não de bash. | O job instala no contêiner as ferramentas GNU que o CLI e a suíte usam, para que ele teste só a versão do bash. O detalhe fica na spec. |
+| O código passa a depender de extensões GNU e a versão do macOS fica cara. | A regra 64 manda usar a forma POSIX quando ela é simples. A revisão de código confere isso, e a nota do Scope lista o que a versão do Mac vai precisar. |
+| Quem usa macOS instala a v1 e não entende por que nada funciona. | A recusa é imediata, com mensagem clara (regra 68), e o README diz que a v1 é só para Linux e WSL e que o macOS vem depois. |
 | O one-liner `curl \| bash` executa código remoto. | URL fixa da tag, HTTPS, sha256 conferido antes de instalar, e o README mostra como baixar e ler o script antes de rodar. |
 | O `--purge` apaga dados por engano. | Confirmação `[y/N]`, que só é pulada com `-y`/`--yes` explícito. EOF conta como não, e o comando nunca toca em `~/.claude` nem nos alvos de symlink. |
-| O usuário apaga a conta sem logout e deixa o item órfão no Keychain do macOS. | `remove` e `--purge` sempre tentam o `claude auth logout` antes e avisam quando não conseguem. |
+| O usuário apaga a conta sem fazer logout antes. | `remove` e `--purge` sempre tentam o `claude auth logout` antes e avisam quando não conseguem. |
 
 ## Open questions
 
-Nenhuma no momento. As sete perguntas do rascunho anterior foram respondidas em 2026-12-15 e viraram as regras 27, 49, 50, 57, 61, 62, 65, 66 e 67.
+Nenhuma no momento. As sete perguntas do rascunho anterior foram respondidas em 2026-12-15 e viraram as regras 27, 49, 50, 57, 61, 62, 65, 66 e 67. A pergunta deixada pela retirada do macOS (outros sistemas além do macOS) foi respondida em 2026-12-15 e ampliou a regra 68: só `Linux` é aceito.

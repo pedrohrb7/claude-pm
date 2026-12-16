@@ -1,0 +1,112 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  SHELLCHECK_VERSION: 0.12.0
+  SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          file="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${file}"
+          printf '%s  %s\n' "$SHELLCHECK_SHA256" "$file" | sha256sum -c -
+          tar -xJf "$file"
+          printf '%s\n' "$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}" >> "$GITHUB_PATH"
+      - name: Lint
+        run: |
+          shellcheck --version
+          shellcheck -S warning bin/claude-pm install.sh test/run.sh test/lib.sh test/cases/*.sh
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install zsh and fish
+        run: sudo apt-get update && sudo apt-get install -y zsh fish
+      - name: Run the suite
+        env:
+          CLAUDE_PM_TEST_STRICT: '1'
+        run: bash test/run.sh
+
+  test-bash-3.2:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the bash 3.2 image
+        run: docker build -t claude-pm-test:bash-3.2 -f test/docker/bash-3.2.Dockerfile test/docker
+      - name: Run the suite under bash 3.2
+        run: docker run --rm --network none -v "$GITHUB_WORKSPACE:/src:ro" claude-pm-test:bash-3.2
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, test-bash-3.2]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate the tag and the versions
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "bad tag: $TAG" >&2
+            exit 1
+          fi
+          version=${TAG#v}
+          file_version=$(sed -n 's/^readonly VERSION="\([0-9][0-9.]*\)"$/\1/p' bin/claude-pm)
+          run_version=$(bash bin/claude-pm --version)
+          if [ "$file_version" != "$version" ]; then
+            echo "VERSION in bin/claude-pm is '$file_version', tag is '$version'" >&2
+            exit 1
+          fi
+          if [ "$run_version" != "claude-pm $version" ]; then
+            echo "--version prints '$run_version', expected 'claude-pm $version'" >&2
+            exit 1
+          fi
+          if ! grep -qF "raw.githubusercontent.com/pedrohrb7/claude-pm/${TAG}/install.sh" README.md; then
+            echo "README.md does not reference the install.sh of $TAG" >&2
+            exit 1
+          fi
+      - name: Build the assets
+        run: |
+          set -euo pipefail
+          mkdir dist
+          install -m 755 bin/claude-pm dist/claude-pm
+          cd dist
+          sha256sum claude-pm > claude-pm.sha256
+      - name: Create the draft release, verify it and publish it
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              gh release delete "$TAG" --yes || true
+            fi
+          }
+          trap cleanup EXIT
+          gh release create "$TAG" dist/claude-pm dist/claude-pm.sha256 --draft --verify-tag --title "$TAG" --generate-notes
+          mkdir verify
+          gh release download "$TAG" --dir verify
+          cd verify
+          sha256sum -c claude-pm.sha256
+          [ "$(bash claude-pm --version)" = "claude-pm ${TAG#v}" ]
+          cd ..
+          gh release edit "$TAG" --draft=false --latest
