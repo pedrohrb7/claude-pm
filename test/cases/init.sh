@@ -362,8 +362,15 @@ words=(claude-pm env work --shell ""); CURRENT=5; _claude-pm
   assert_out_has "run:run claude as an account"
   assert_out_has "main work"
   assert_out_has "files -/"
-  assert_out_has "bash zsh fish"
+  assert_out_has "bash zsh fish vscode"
   assert_out_has "sh fish"
+}
+
+test_init_bash_and_fish_complete_vscode() {
+  cli init bash
+  assert_out_has 'compgen -W "bash zsh fish vscode"'
+  cli init fish
+  assert_out_has "-a 'bash zsh fish vscode'"
 }
 
 # --- completion: fish ---
@@ -403,4 +410,15 @@ test_init_hint_per_shell_and_wrapper() {
   run_tty "$REPO/bin/claude-pm" init fish
   assert_out_has "claude-pm init fish | source"
   assert_out_has "config.fish"
+}
+
+test_init_vscode_usage_line_lists_both_forms() {
+  cli init
+  assert_code 2
+  assert_err_eq "claude-pm: error: usage: claude-pm init <bash|zsh|fish> [--wrapper] | init vscode"
+  cli init bash vscode
+  assert_code 2
+  cli init vscode --wrapper
+  assert_code 2
+  assert_out_empty
 }

@@ -9,13 +9,13 @@ Linux and WSL only. macOS is planned for a future version. Native Windows and an
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/pedrohrb7/claude-pm/v1.0.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/pedrohrb7/claude-pm/v1.1.0/install.sh | bash
 ```
 
 To read the script before running it:
 
 ```bash
-curl -fsSL -o install.sh https://raw.githubusercontent.com/pedrohrb7/claude-pm/v1.0.0/install.sh
+curl -fsSL -o install.sh https://raw.githubusercontent.com/pedrohrb7/claude-pm/v1.1.0/install.sh
 less install.sh
 bash install.sh
 ```
@@ -27,7 +27,7 @@ The installer needs `curl` or `wget`, and `sha256sum`. It downloads `claude-pm` 
 | `CLAUDE_PM_BIN_DIR` | Install into this absolute directory instead of `~/.local/bin`. |
 | `CLAUDE_PM_VERSION` | Install this version instead of the latest. |
 
-If the install directory is not in your `PATH`, the installer prints the line to add to your shell's rc file (for example `export PATH="$HOME/.local/bin:$PATH"`).
+If the install directory is not in your `PATH`, the installer prints the line to add to your shell's rc file (for example `export PATH="$HOME/.local/bin:$PATH"`). After the `init` hint it also prints the VS Code setting line and its steps (the output of `claude-pm init vscode`, see [Editors](#editors)); it prints nothing of this when the same version is already installed.
 
 ## Quick start
 
@@ -50,13 +50,15 @@ claude-pm work               # start claude as 'work'
 | `remove`, `rm <name> [-y]` | Remove an account (see [Removing accounts](#removing-accounts)). |
 | `run [name] [--] [args...]` | Run `claude` as an account. |
 | `login`, `logout`, `status` `[name]` | `claude auth login`, `logout` and `status --text`. |
-| `exec <name> [--] <cmd> [args...]` | Run any command with the account's environment. |
+| `exec [name] -- <cmd> [args...]` | Run any command with an account's environment. Without a name, the account is resolved for this directory and `--` is required. With a name, `--` is optional. |
+| `claude-pm /abs/path/to/claude [args...]` | Wrapper mode, for the VS Code panel (see [Editors](#editors)). |
 | `use <name>` | Set the default account. |
 | `pin <name>` / `unpin` | Write or remove `.claude-account` in this directory. |
 | `which`, `current [name]` | Show the account, its login and where the choice comes from. |
-| `env <name>` / `env --reset` | Print shell code that selects or clears the account. |
+| `env <name>` / `env --reset` | Print shell code that selects or clears the account (also drops the [inherited choice](#inherited-choice)). |
 | `share <name>` | Link settings from `~/.claude` into the account. |
 | `init <bash\|zsh\|fish> [--wrapper]` | Print shell completion, and optionally a `claude` function. |
+| `init vscode` | Print the VS Code setting line (stdout) and the steps to use it (stderr). Writes no file. |
 | `doctor` | Check the installation. |
 | `update [--version X]` | Update claude-pm. |
 | `uninstall [--purge] [-y]` | Remove claude-pm. |
@@ -69,12 +71,23 @@ Exit codes: 0 ok, 1 runtime error, 2 usage error. `claude-pm help` prints the fu
 
 Without an explicit name, the first rule that matches wins:
 
-1. a `.claude-account` file in this directory or any parent (searched from the logical `PWD`);
-2. the `CLAUDE_PM_ACCOUNT` environment variable;
-3. the default set with `claude-pm use`;
-4. `main`.
+1. an account chosen by name in a parent claude-pm (see [Inherited choice](#inherited-choice));
+2. a `.claude-account` file in this directory or any parent (searched from the logical `PWD`);
+3. the `CLAUDE_PM_ACCOUNT` environment variable;
+4. the default set with `claude-pm use`;
+5. `main`.
 
-An account that does not exist is an error; it never falls through to the next rule. An invalid pin file is reported with a warning and the next rule applies. `claude-pm which` shows the result and its source.
+An account that does not exist is an error; it never falls through to the next rule. Errors for a missing account (in `run`, the shortcut, `login`, `logout`, `status`, `exec` and wrapper mode) end with a hint to fix it, such as `create it with 'claude-pm add <name>' or run 'claude-pm unpin' in <dir>`; the hint depends on where the name came from. An invalid pin file is reported with a warning and the next rule applies. `claude-pm which` shows the result and its source.
+
+### Inherited choice
+
+When you name an account (`claude-pm work`, `run work`, `exec work -- ...`), claude-pm marks the processes it starts with the internal variable `CLAUDE_PM_CHOSEN`. Inside them, a later `claude-pm` call without a name keeps using that account, even in a folder pinned to another one: an account you passed explicitly wins over a pin. `exec -- <cmd>` without a name does not create the mark.
+
+- `CLAUDE_PM_CHOSEN` is internal. Never set it by hand. It only counts when it equals `CLAUDE_PM_ACCOUNT`; otherwise it is ignored silently.
+- `which`, `list` and `doctor` show the source as `chosen by name in a parent claude-pm`.
+- `claude-pm env <name>` and `claude-pm env --reset` remove the mark, so the terminal follows the pin again.
+- `pin` and `unpin` warn when the shell still has an inherited choice, because the new pin does not apply there.
+- Long-lived processes keep the mark: a `tmux` server started from `claude-pm work` hands `work` to every pane. Run `eval "$(claude-pm env --reset)"` in a pane to release it.
 
 ## Pin, env, exec
 
@@ -88,7 +101,7 @@ An account that does not exist is an error; it never falls through to the next r
   ```
 
   `--shell sh|fish` overrides the shell, which is otherwise detected from the parent process (fallback `sh`). `env main` removes `CLAUDE_CONFIG_DIR` and exports `CLAUDE_PM_ACCOUNT=main`.
-- **exec:** `claude-pm exec work -- some-command` runs any command with that account's environment.
+- **exec:** `claude-pm exec work -- some-command` runs any command with that account's environment. `claude-pm exec -- some-command` uses the account resolved for the current directory.
 
 ## Share and adopt
 
@@ -109,6 +122,40 @@ claude-pm init fish | source
 ```
 
 This completes commands, account names and options. With `--wrapper` it also defines a `claude` function that always runs `claude-pm run -- args`; inside it, `command claude` bypasses the function, so there is no recursion. An exported `claude` function (`export -f`) is ignored by claude-pm, which finds the real binary with `type -P`.
+
+## Editors
+
+### Neovim
+
+```bash
+claude-pm exec -- nvim              # the account resolved for this folder
+alias nv='claude-pm exec -- nvim'   # suggested alias
+claude-pm exec work -- nvim         # force another account
+```
+
+Each Neovim instance has one account, fixed when it opens; plugins that run `claude` inside it use that account.
+
+### VS Code
+
+```bash
+claude-pm init vscode
+```
+
+It prints one line for the settings (`"claudeCode.claudeProcessWrapper": "/abs/path/to/claude-pm"`) and the steps on stderr. It reads and writes no VS Code file. Paste the line in the user settings (`Preferences: Open User Settings (JSON)`); on WSL, in the Remote Settings (`Preferences: Open Remote Settings (JSON)` in a window connected to WSL). Then run `Developer: Reload Window`. The Claude Code panel then runs through claude-pm (wrapper mode) and uses the account resolved for the workspace folder, the same one `claude-pm which` shows there. Run "Reload Window" again after changing a pin. The integrated terminal already follows the pin, and `/ide` connects as usual.
+
+Notes:
+
+- Do not set `CLAUDE_CONFIG_DIR` in `claudeCode.environmentVariables`; claude-pm sets it per account.
+- Wrapper mode has [limitations from the extension](https://code.claude.com/docs/en/vs-code-settings.md): it has no access to your terminals and tabs, a conversation may start in another permission mode, and it needs Claude Code v2.1.339 or newer.
+- Settings Sync copies the absolute path to your other machines. Add `claudeCode.claudeProcessWrapper` to `settingsSync.ignoredSettings`.
+- `exec <name> -- code .` only forces the account when it starts a new VS Code instance. If VS Code is already open, `code .` hands the folder to it; close VS Code first or use `code --user-data-dir <dir> .`.
+- Not tested: VS Code Insiders, VSCodium and Cursor. `doctor` and `uninstall` do not read them, nor `.vscode/settings.json`.
+- Security: a `.claude-account` in a cloned folder you do not trust chooses which of your existing accounts the panel uses, and the panel shows no indicator. Run `claude-pm which` in the folder to check.
+- If the panel does not open: run `claude-pm which` in the folder (a pin to a missing account fails with a fix hint), run `claude-pm doctor`, and read `Claude Code: Show Logs`.
+
+`claude-pm doctor` adds one `vscode:` line per VS Code settings file that exists (`~/.config/Code/User/settings.json` and `~/.vscode-server/data/Machine/settings.json`): wrapper off, wrapper on, or a warning when the value starts with `~`, is relative, points to another file, or cannot be read. It is never a FAIL. `claude-pm uninstall` warns you to remove the setting, because the panel stops opening without claude-pm.
+
+Rollback: before `claude-pm update --version 1.0.0`, remove the `claudeCode.claudeProcessWrapper` line; version 1.0.0 does not know wrapper mode and the panel would stop opening. Results of manual checks with multi-root workspaces, windows without a folder and an already running WSL server are not available yet.
 
 ## Removing accounts
 
@@ -140,8 +187,8 @@ Claude Code reads its settings and login from the directory in [`CLAUDE_CONFIG_D
 
 - Credential environment variables (such as `ANTHROPIC_API_KEY` or auth tokens) and third-party provider settings take precedence over the account login in Claude Code; claude-pm warns when it sees them.
 - Console keyless usage and `ant` profiles are not separated per account.
-- Linux and WSL only in v1.
-- A valid `.claude-account` in a cloned repository selects which of your accounts runs there. There is no trust step in v1: read the file before running `claude-pm` in a repository you do not control.
+- Linux and WSL only.
+- A valid `.claude-account` in a cloned repository selects which of your accounts runs there, including in the VS Code panel when wrapper mode is on. There is no trust step: read the file before running `claude-pm` or opening the panel in a repository you do not control.
 - A `.claude-account` that is a symlink is ignored with a warning, and `pin` refuses to write over one.
 - `adopt` refuses `$HOME` and directories that contain `~/.claude`.
 - Use only accounts that are yours.
