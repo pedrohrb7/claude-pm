@@ -155,11 +155,14 @@ test_launch_login_resolves_without_name() {
 
 test_launch_exec_inherits_environment() {
   cli add work
+  # shellcheck disable=SC2016 # single quotes intentional: the inner sh must expand the variables
   cli exec work -- sh -c 'printf "%s|%s\n" "$CLAUDE_CONFIG_DIR" "$CLAUDE_PM_ACCOUNT"'
   assert_code 0
   assert_out_eq "$HOME/.local/share/claude-pm/accounts/work|work"
+  # shellcheck disable=SC2016 # single quotes intentional: the inner sh must expand the variables
   cli exec work sh -c 'printf "%s|%s\n" "${CLAUDE_CONFIG_DIR-unset}" "$CLAUDE_PM_ACCOUNT"'
   assert_out_eq "$HOME/.local/share/claude-pm/accounts/work|work"
+  # shellcheck disable=SC2016 # single quotes intentional: the inner sh must expand the variables
   cli exec main -- sh -c 'printf "%s|%s\n" "${CLAUDE_CONFIG_DIR-unset}" "$CLAUDE_PM_ACCOUNT"'
   assert_out_eq "unset|main"
   assert_claude_not_called
@@ -310,6 +313,7 @@ test_launch_broken_adopted_account_is_1() {
 }
 
 test_launch_exported_function_claude_is_ignored() {
+  # shellcheck disable=SC2329 # never called directly: exported to check the launch ignores it
   claude() { printf '%s\n' "FUNCTION CLAUDE"; }
   export -f claude
   cli run -- x

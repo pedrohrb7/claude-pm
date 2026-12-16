@@ -1,9 +1,10 @@
 # claude-pm v1
 
 - **Date:** 2026-12-15
-- **Status:** Approved
+- **Status:** Implemented
 - **Spec:** [spec.md](spec.md)
 - **Revisão:** 2026-12-15 - o macOS saiu da v1 e fica para uma versão futura (ver Context e Scope). O plano estava `Approved` e voltou para `Draft` porque o escopo mudou. Regras alteradas: 42, 64, 65 e 66. Regra nova: 68, que aceita só `Linux` e recusa o macOS e qualquer outro sistema.
+- **Fechamento:** 2026-12-16 - correção factual, sem mudar escopo nem regras: o Context, o Scope e a regra 67 passam a registrar que o `SPEC.md` da raiz foi removido em 2026-12-15.
 
 ## Goal
 
@@ -21,7 +22,7 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 
 ## Context
 
-- O `claude-pm` nasceu como ferramenta pessoal dentro de um repositório de dotfiles (o `SPEC.md` na raiz deste repositório, só para Linux, com dados em `~/.claude-pm` e sem publicação). Ele já foi removido de lá, e agora vira um projeto próprio e público em `github.com/pedrohrb7/claude-pm`. O `SPEC.md` é histórico: onde ele conflita com o `PRD.md` ou com este plano, valem o `PRD.md` e este plano. Ele será removido da raiz quando a `spec.md` da v1 for aprovada (regra 67).
+- O `claude-pm` nasceu como ferramenta pessoal dentro de um repositório de dotfiles (o `SPEC.md` na raiz deste repositório, só para Linux, com dados em `~/.claude-pm` e sem publicação). Ele já foi removido de lá, e agora vira um projeto próprio e público em `github.com/pedrohrb7/claude-pm`. O `SPEC.md` era histórico: onde ele conflitava com o `PRD.md` ou com este plano, valiam o `PRD.md` e este plano. Ele foi removido da raiz em 2026-12-15, depois da aprovação da `spec.md` da v1 (regra 67), e continua no histórico do git.
 - Ter um diretório de configuração por conta, via `CLAUDE_CONFIG_DIR`, é o jeito documentado de manter várias contas logadas ([Authentication - Log in with multiple accounts](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts)).
 - No Linux (e no WSL, que se comporta como Linux), o Claude Code guarda o login em `.credentials.json`, com modo 0600, dentro do `CLAUDE_CONFIG_DIR` quando ele está definido. Por isso cada conta tem as suas credenciais dentro do próprio diretório, sem que o `claude-pm` toque nelas ([Authentication - Credential management](https://code.claude.com/docs/en/authentication#credential-management)).
 - Em 2026-12-15, o usuário decidiu tirar o macOS da v1. Ele vem numa versão futura (ver a nota no Scope). A v1 continua compatível com o bash 3.2, testado no CI do Linux com a imagem `bash:3.2`, e evita extensões GNU quando há alternativa POSIX simples, para facilitar essa versão.
@@ -53,7 +54,7 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
 - Integração opt-in com bash, zsh e fish: autocompletar e a função `claude`, as duas via `claude-pm init <shell>`.
 - O `install.sh`, as releases com tag no GitHub (o executável e o seu `.sha256`) e o `update` com troca atômica.
 - O workflow de CI no GitHub Actions: roda os testes no Linux, com o bash do runner e com a imagem `bash:3.2`, e, num push de tag, publica a release.
-- A remoção do `SPEC.md` antigo da raiz, depois que a `spec.md` da v1 for aprovada.
+- A remoção do `SPEC.md` antigo da raiz, depois da aprovação da `spec.md` da v1 (feita em 2026-12-15).
 - O README público em inglês, a licença MIT e a ajuda do CLI em inglês.
 - Testes automatizados no Linux. Verificação manual no Linux e no WSL antes da primeira release.
 
@@ -300,7 +301,7 @@ Quem usa o Claude Code com mais de uma conta (pessoal, trabalho, clientes) insta
     - garante que `claude-pm --version` do asset publicado imprime a versão da tag.
 
     Uma tag cuja versão não bate com a do script falha sem publicar nada.
-67. Quando a `spec.md` da v1 for aprovada, o `SPEC.md` antigo é removido da raiz do repositório (o histórico do git o preserva). Até lá, ele fica como está.
+67. Quando a `spec.md` da v1 for aprovada, o `SPEC.md` antigo é removido da raiz do repositório (o histórico do git o preserva). Cumprida em 2026-12-15: o `SPEC.md` foi removido com o sim do usuário, depois da aprovação da `spec.md`.
 
 ### Plataforma não suportada
 
