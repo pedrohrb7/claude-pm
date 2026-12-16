@@ -1,7 +1,7 @@
 # claude-pm v1 - especificação técnica
 
 - **Date:** 2026-12-15
-- **Status:** In progress
+- **Status:** Implemented
 - **Plan:** [plan.md](plan.md)
 - **Implementation log:** [log.md](log.md)
 - **Revisão:** 2026-12-15 - atualizada a partir do plano revisado: a v1 é só Linux e WSL. Saíram o runner macOS, as ferramentas BSD, o fallback `shasum`, a sintaxe BSD do `script`, o `~/.bash_profile` no Darwin e o aviso do Keychain. Entraram o job do CI com a imagem `bash:3.2` e a recusa de plataforma da regra 68.
@@ -619,7 +619,7 @@ Em qualquer falha, o executável fica intacto (regra 59).
 2. `sudo apt-get update && sudo apt-get install -y zsh fish`. O `script` já vem no runner.
 3. Suíte `cli`: `bash test/run.sh`, com `CLAUDE_PM_TEST_STRICT=1`.
 
-**Job `test-bash-3.2`** (regra 65, segundo item):
+**Job `test-bash-3.2`** (regra 65, segundo item). O GitHub não aceita ponto no ID de um job, então a chave YAML é `test-bash-3_2`, com `name: test-bash-3.2`; o check aparece no GitHub como `test-bash-3.2`, e é por esse nome que esta spec se refere ao job:
 
 1. Checkout.
 2. `docker build -t claude-pm-test:bash-3.2 -f test/docker/bash-3.2.Dockerfile test/docker`. O contexto é só `test/docker`, porque a imagem não copia o repositório.
@@ -647,7 +647,7 @@ CMD ["bash", "test/run.sh"]
 - **Comando:** o `ENTRYPOINT` da imagem repassa o `CMD`, e `bash` resolve para `/usr/local/bin/bash`, então o próprio harness também roda no bash 3.2.
 - O mesmo `docker build` e `docker run` reproduzem o job numa máquina Linux com Docker. Quem roda é o usuário; os agentes não executam contêineres.
 
-**Job `release`:** `if: startsWith(github.ref, 'refs/tags/v')`, `needs: [lint, test, test-bash-3.2]`, `ubuntu-24.04`, com `GH_TOKEN: ${{ github.token }}`.
+**Job `release`:** `if: startsWith(github.ref, 'refs/tags/v')`, `needs: [lint, test, test-bash-3_2]`, `ubuntu-24.04`, com `GH_TOKEN: ${{ github.token }}`.
 
 1. Valida a tag com `^v[0-9]+\.[0-9]+\.[0-9]+$`.
 2. A versão lida pelo `sed` e a saída de `bash bin/claude-pm --version` batem com a tag. O `README.md` contém `raw.githubusercontent.com/pedrohrb7/claude-pm/<tag>/install.sh` (regra 54). Se algo não bater, falha antes de criar qualquer coisa.
@@ -906,7 +906,7 @@ Suítes do `CLAUDE.md`: `cli` (`bash test/run.sh`) e `lint` (`shellcheck -S warn
   - num PR, os jobs `lint`, `test` e `test-bash-3.2` ficam verdes; o log do `test-bash-3.2` mostra `bash under test: /usr/local/bin/bash 3.2.57(1)-release` e `0 skipped`, e o do `test` também mostra `0 skipped`;
   - o job `release` é pulado fora de tags e depende dos três jobs;
   - `shellcheck` e `actionlint` (se disponível localmente) não acusam nada no YAML.
-- **Status:** pending
+- **Status:** done
 
 ## Verification
 

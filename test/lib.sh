@@ -18,6 +18,7 @@ case $BASH_UNDER_TEST in
 esac
 [ -f "$BASH_UNDER_TEST" ] && [ -x "$BASH_UNDER_TEST" ] ||
   lib_abort "CLAUDE_PM_TEST_BASH is not an executable file: '$BASH_UNDER_TEST'"
+# shellcheck disable=SC2016 # single quotes intentional: the inner bash must expand BASH_VERSION
 BASH_UNDER_TEST_VERSION=$("$BASH_UNDER_TEST" -c 'printf %s "$BASH_VERSION"') ||
   lib_abort "cannot run '$BASH_UNDER_TEST'"
 if [ -n "${CLAUDE_PM_TEST_REQUIRE_BASH:-}" ] &&

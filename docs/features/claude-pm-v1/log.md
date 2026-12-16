@@ -294,3 +294,14 @@
 - **Migrations / env vars:** nenhuma.
 - **Docs pending:** a spec (seção 13, linha do job `release`) ainda mostra `needs: [lint, test, test-bash-3.2]`; o ID real é `test-bash-3_2`.
 - **Pendente:** um novo push precisa confirmar que o workflow é aceito e que os jobs passam.
+
+### Task 13 - Workflow de CI, imagem `bash:3.2` e release (done)
+
+- **Verificação:** o usuário confirmou em 2026-12-16 que o workflow rodou com sucesso depois da correção do ID do job. Como os jobs `test` e `test-bash-3.2` rodam com `CLAUDE_PM_TEST_STRICT=1` (um teste pulado vira falha) e o `test-bash-3.2` com `CLAUDE_PM_TEST_REQUIRE_BASH=3` (aborta fora do bash 3), o verde cobre o `0 skipped`, o bash 3.2 e o `docker build` da imagem. O job `release` só roda em tags `v*` e ainda não rodou.
+
+### Fechamento (2026-12-16)
+
+- Branch `feat/claude-pm-v1` mergeada no `main` (PR #1), com o CI verde.
+- Spec: seção 13 corrigida para o ID real do job (`test-bash-3_2`, nome exibido `test-bash-3.2`).
+- Plano: as menções ao `SPEC.md` da raiz passaram para o passado (removido em 2026-12-15, regra 67 cumprida).
+- `test/lib.sh` e `test/cases/launch.sh`: diretivas locais `# shellcheck disable=` com o motivo, para as notas de nível info que são propositais (SC2016 em `test/lib.sh:21` e em 3 linhas `sh -c` de `launch.sh`; SC2329 na função `claude()`). Nenhuma mudança de comportamento; isso substitui o refactor que ia para o backlog.
