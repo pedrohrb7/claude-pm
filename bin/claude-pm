@@ -1,0 +1,1793 @@
+#!/usr/bin/env bash
+# claude-pm - manage several Claude Code accounts.
+set -euo pipefail
+
+# --- 1. constants -----------------------------------------------------------
+
+readonly VERSION="1.0.0"
+readonly RELEASES_URL="https://github.com/pedrohrb7/claude-pm/releases"
+readonly SHARE_ITEMS="CLAUDE.md settings.json keybindings.json agents commands skills output-styles hooks templates"
+readonly NAME_RE='^[abcdefghijklmnopqrstuvwxyz0123456789][abcdefghijklmnopqrstuvwxyz0123456789_-]{0,39}$'
+
+# --- 2. platform (rule 68) --------------------------------------------------
+
+check_platform() {
+  local os
+  os=$(uname -s 2>/dev/null) || os=
+  os=${os//[[:cntrl:]]/}
+  case $os in
+    Linux) return 0 ;;
+    Darwin) printf '%s\n' "claude-pm: error: macOS not supported yet; claude-pm runs on Linux and WSL only" >&2 ;;
+    *) printf '%s\n' "claude-pm: error: unsupported operating system '${os:-unknown}'; claude-pm runs on Linux and WSL only" >&2 ;;
+  esac
+  exit 1
+}
+
+# --- 3. output --------------------------------------------------------------
+
+# Color escapes (C_OUT_* for stdout, C_ERR_* for stderr) are set only by
+# setup_colors, per file descriptor; until then they are unset and read as empty.
+setup_colors() {
+  local esc plain=0
+  C_OUT_GREEN='' C_OUT_RED='' C_OUT_YELLOW='' C_OUT_RESET=''
+  C_ERR_RED='' C_ERR_YELLOW='' C_ERR_RESET=''
+  esc=$(printf '\033')
+  if [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = dumb ]; then
+    plain=1
+  fi
+  if [ "$plain" = 0 ] && [ -t 1 ]; then
+    C_OUT_GREEN="${esc}[32m"
+    C_OUT_RED="${esc}[31m"
+    C_OUT_YELLOW="${esc}[33m"
+    C_OUT_RESET="${esc}[0m"
+  fi
+  if [ "$plain" = 0 ] && [ -t 2 ]; then
+    C_ERR_RED="${esc}[31m"
+    C_ERR_YELLOW="${esc}[33m"
+    C_ERR_RESET="${esc}[0m"
+  fi
+  return 0
+}
+
+err() {
+  printf '%s\n' "claude-pm: ${C_ERR_RED:-}error${C_ERR_RESET:-}: $*" >&2
+}
+
+# While WARN_COLLECT is 1 (doctor), warnings go to WARN_LINES, one per line,
+# instead of stderr.
+warn() {
+  if [ "${WARN_COLLECT:-0}" = 1 ]; then
+    WARN_LINES="${WARN_LINES:-}${*//[[:cntrl:]]/}"$'\n'
+    return 0
+  fi
+  printf '%s\n' "claude-pm: ${C_ERR_YELLOW:-}warning${C_ERR_RESET:-}: $*" >&2
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+# die <code> <msg>
+die() {
+  local code=$1
+  shift
+  err "$*"
+  exit "$code"
+}
+
+# --- 4. paths ---------------------------------------------------------------
+
+# SELF is the executable in use, never canonicalized (update/uninstall need to
+# know whether it is a symlink).
+set_self() {
+  local p=${1:-}
+  case $p in
+    */*) ;;
+    *) p=$(type -P -- "$p" 2>/dev/null) || p=${1:-} ;;
+  esac
+  case $p in
+    /*) ;;
+    *) p="$PWD/$p" ;;
+  esac
+  SELF=$p
+}
+
+# xdg_base <VAR> <fallback relative to HOME>: the variable when it is an
+# absolute path, otherwise $HOME/<fallback> (rule 1).
+xdg_base() {
+  local v=${!1:-}
+  case $v in
+    /*) printf '%s' "${v%/}" ;;
+    *) printf '%s' "$HOME/$2" ;;
+  esac
+}
+
+# canon_path <abs path>: physical path, also for a path that does not exist yet
+# (the POSIX equivalent of realpath -m): climbs to the first existing directory,
+# resolves it with cd -P and appends the rest.
+canon_path() {
+  local p=$1 rest='' canon
+  while [ "$p" != / ] && [ -n "$p" ] && [ ! -d "$p" ]; do
+    rest="/${p##*/}$rest"
+    p=${p%/*}
+  done
+  [ -n "$p" ] || p=/
+  canon=$( (cd -P -- "$p" 2>/dev/null && pwd -P)) || canon=$p
+  [ "$canon" != / ] || canon=
+  p=$canon$rest
+  printf '%s' "${p:-/}"
+}
+
+# tilde <path>: shows ~/... when the path is under HOME (logical or canonical).
+tilde() {
+  local p=$1
+  case $p in
+    "$HOME") printf '%s' '~' ;;
+    "$HOME"/*) printf '%s' "~${p#"$HOME"}" ;;
+    "${HOME_CANON:-}"/*) printf '%s' "~${p#"$HOME_CANON"}" ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+
+# init_paths: computes the global paths once; creates nothing.
+init_paths() {
+  local base
+  base=$(xdg_base XDG_CONFIG_HOME .config)
+  CONFIG_DIR="$base/claude-pm"
+  CONFIG_FILE="$CONFIG_DIR/config"
+  HOME_CANON=$( (cd -P -- "$HOME" 2>/dev/null && pwd -P)) || HOME_CANON=$HOME
+  base=$(xdg_base XDG_DATA_HOME .local/share)
+  DATA_DIR=$(canon_path "$base/claude-pm")
+  ACCOUNTS_DIR="$DATA_DIR/accounts"
+  CONFIG_LOADED=0
+  CONFIG_DEFAULT=
+  CONFIG_DEFAULT_LINE=0
+}
+
+# --- 5. config --------------------------------------------------------------
+
+# trim <string>: sets TRIMMED without leading and trailing [[:space:]] (incl. \r).
+trim() {
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  v=${v%"${v##*[![:space:]]}"}
+  TRIMMED=$v
+}
+
+# config_load: reads CONFIG_FILE once into CONFIG_DEFAULT / CONFIG_DEFAULT_LINE.
+# The file is parsed as text, never executed.
+config_load() {
+  [ "$CONFIG_LOADED" = 0 ] || return 0
+  CONFIG_LOADED=1
+  CONFIG_DEFAULT=
+  CONFIG_DEFAULT_LINE=0
+  [ -e "$CONFIG_FILE" ] || return 0
+  if [ ! -f "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; then
+    warn "cannot read $CONFIG_FILE, ignoring it"
+    return 0
+  fi
+  local line key val n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    trim "$line"
+    line=$TRIMMED
+    case $line in
+      '' | '#'*) continue ;;
+    esac
+    case $line in
+      *=*) ;;
+      *)
+        warn "$CONFIG_FILE:$n: ignoring line without '='"
+        continue
+        ;;
+    esac
+    trim "${line%%=*}"
+    key=$TRIMMED
+    trim "${line#*=}"
+    val=$TRIMMED
+    if [ "$key" != default ]; then
+      warn "$CONFIG_FILE:$n: unknown key '${key//[[:cntrl:]]/}'"
+      continue
+    fi
+    if ! is_valid_name "$val"; then
+      warn "$CONFIG_FILE:$n: invalid account name '${val//[[:cntrl:]]/}', ignoring"
+      continue
+    fi
+    CONFIG_DEFAULT=$val
+    CONFIG_DEFAULT_LINE=$n
+  done <"$CONFIG_FILE"
+  return 0
+}
+
+# resolve_link_target <path>: follows symlinks (readlink without flags), at most
+# 40 hops; prints the final path. A relative target is resolved against the
+# directory of the link. Returns 1 after more than 40 hops.
+resolve_link_target() {
+  local p=$1 t hops=0
+  while [ -L "$p" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || return 1
+    t=$(readlink "$p") || return 1
+    case $t in
+      /*) p=$t ;;
+      *) p="${p%/*}/$t" ;;
+    esac
+  done
+  printf '%s' "$p"
+}
+
+# _config_emit <set|unset> <name> <file>: prints the new content of the config.
+_config_emit() {
+  local mode=$1 name=$2 file=$3 line key done_set=0
+  if [ -f "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      trim "$line"
+      case $TRIMMED in
+        '' | '#'*)
+          printf '%s\n' "$line" || return 1
+          continue
+          ;;
+        *=*)
+          trim "${TRIMMED%%=*}"
+          key=$TRIMMED
+          ;;
+        *) key= ;;
+      esac
+      if [ "$key" = default ]; then
+        if [ "$mode" = set ] && [ "$done_set" = 0 ]; then
+          done_set=1
+          printf '%s\n' "default=$name" || return 1
+        fi
+        continue
+      fi
+      printf '%s\n' "$line" || return 1
+    done <"$file"
+  fi
+  if [ "$mode" = set ] && [ "$done_set" = 0 ]; then
+    printf '%s\n' "default=$name" || return 1
+  fi
+  return 0
+}
+
+# _config_rewrite <set|unset> [name]: atomic edit of the real file behind
+# CONFIG_FILE (a symlink is followed and kept). Only the 'default' key is written.
+_config_rewrite() {
+  local mode=$1 name=${2:-} target dir um
+  target=$(resolve_link_target "$CONFIG_FILE") || die 1 "too many levels of symbolic links: $CONFIG_FILE"
+  dir=${target%/*}
+  [ -n "$dir" ] || dir=/
+  mkdir -p -- "$dir" || die 1 "cannot create directory $dir"
+  CONFIG_TMP=$(mktemp "$dir/.config.XXXXXX") || die 1 "cannot write $target"
+  trap 'rm -f -- "${CONFIG_TMP:-}"' EXIT
+  if ! _config_emit "$mode" "$name" "$target" >"$CONFIG_TMP"; then
+    die 1 "cannot write $target"
+  fi
+  um=$(umask)
+  chmod "$(printf '%o' $((0666 & ~0$um)))" "$CONFIG_TMP" || die 1 "cannot write $target"
+  mv -f -- "$CONFIG_TMP" "$target" || die 1 "cannot write $target"
+  trap - EXIT
+  CONFIG_TMP=
+  CONFIG_LOADED=0
+}
+
+config_set_default() { _config_rewrite set "$1"; }
+config_unset_default() { _config_rewrite unset; }
+
+# --- 6. names and accounts --------------------------------------------------
+
+is_valid_name() {
+  local re=$NAME_RE
+  [[ ${1:-} =~ $re ]]
+}
+
+is_reserved() {
+  case ${1:-} in
+    main | run | add | adopt | login | logout | status | list | ls | use | pin | unpin | which | current | \
+      env | exec | share | remove | rm | doctor | init | update | uninstall | help | __accounts)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# account_kind <name>: none | dir | adopted | broken | other
+account_kind() {
+  local p="$ACCOUNTS_DIR/$1"
+  if [ -L "$p" ]; then
+    if [ -d "$p" ]; then
+      printf '%s' adopted
+    elif [ -e "$p" ]; then
+      printf '%s' other
+    else
+      printf '%s' broken
+    fi
+  elif [ -d "$p" ]; then
+    printf '%s' dir
+  elif [ -e "$p" ]; then
+    printf '%s' other
+  else
+    printf '%s' none
+  fi
+}
+
+# require_account <name>: an explicit name of an existing account (or main).
+# Invalid: exit 2. Valid but missing: exit 1.
+require_account() {
+  local n=$1 kind
+  [ "$n" != main ] || return 0
+  if ! is_valid_name "$n"; then
+    die 2 "invalid account name '${n//[[:cntrl:]]/}' (use a-z, 0-9, '_' and '-', up to 40 characters)"
+  fi
+  kind=$(account_kind "$n")
+  case $kind in
+    none | other) die 1 "account '$n' does not exist (see: claude-pm list)" ;;
+  esac
+  return 0
+}
+
+# account_dir <name>: the real directory behind an account (normal or adopted);
+# fails when the target is missing.
+account_dir() {
+  (cd -P -- "$ACCOUNTS_DIR/$1" 2>/dev/null && pwd -P)
+}
+
+# list_account_names: valid, non-reserved names in accounts/ (any kind except
+# none and other), one per line. Everything else is ignored silently.
+list_account_names() {
+  local p n kind
+  for p in "$ACCOUNTS_DIR"/*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    n=${p##*/}
+    is_valid_name "$n" || continue
+    ! is_reserved "$n" || continue
+    kind=$(account_kind "$n")
+    case $kind in
+      none | other) continue ;;
+    esac
+    printf '%s\n' "$n"
+  done
+  return 0
+}
+
+# read_login <.claude.json>: prints "email (org)" or a placeholder.
+# Never opens credentials; the file is only searched, never executed.
+read_login() {
+  local f=$1 email org v
+  if [ ! -e "$f" ]; then
+    printf '%s' '(not logged in)'
+    return 0
+  fi
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    printf '%s' '(unreadable)'
+    return 0
+  fi
+  if ! grep -q '"oauthAccount"' "$f" 2>/dev/null; then
+    printf '%s' '(not logged in)'
+    return 0
+  fi
+  email=$(grep -o '"emailAddress"[[:space:]]*:[[:space:]]*"[^"]*"' "$f" 2>/dev/null || true)
+  email=${email%%$'\n'*}
+  org=$(grep -o '"organizationName"[[:space:]]*:[[:space:]]*"[^"]*"' "$f" 2>/dev/null || true)
+  org=${org%%$'\n'*}
+  v=${email#*:}
+  trim "$v"
+  v=${TRIMMED#\"}
+  email=${v%\"}
+  v=${org#*:}
+  trim "$v"
+  v=${TRIMMED#\"}
+  org=${v%\"}
+  email=${email//[[:cntrl:]]/}
+  org=${org//[[:cntrl:]]/}
+  if [ -z "$email" ]; then
+    printf '%s' '(unknown)'
+  elif [ -z "$org" ]; then
+    printf '%s' "$email"
+  else
+    printf '%s' "$email ($org)"
+  fi
+}
+
+# ensure_data_dir: creates DATA_DIR and ACCOUNTS_DIR (mode 700 each, one level at
+# a time because mkdir -m applies only to the last component). Only add/adopt.
+ensure_data_dir() {
+  local d
+  mkdir -p -- "${DATA_DIR%/*}" || die 1 "cannot create directory ${DATA_DIR%/*}"
+  for d in "$DATA_DIR" "$ACCOUNTS_DIR"; do
+    [ -d "$d" ] && continue
+    mkdir -m 700 -- "$d" || die 1 "cannot create directory $d"
+  done
+  return 0
+}
+
+# check_new_name <name>: a name for a new account. Invalid or reserved: exit 2;
+# already in use (any kind but none): exit 1.
+check_new_name() {
+  local n=$1
+  if ! is_valid_name "$n"; then
+    die 2 "invalid account name '${n//[[:cntrl:]]/}' (use a-z, 0-9, '_' and '-', up to 40 characters)"
+  fi
+  if is_reserved "$n"; then
+    die 2 "'$n' is a reserved name; choose another account name"
+  fi
+  if [ "$(account_kind "$n")" != none ]; then
+    die 1 "account '$n' already exists (see: claude-pm list)"
+  fi
+  return 0
+}
+
+# --- 7. resolution (rules 22 to 25) ------------------------------------------
+
+# find_pin <start dir>: climbs from the dir to / looking for a .claude-account
+# that is a regular file or a symlink (a symlink is never read). Sets PIN_FILE
+# (empty when none), PIN_VALUE (first line, trimmed), PIN_VALID (1 when it is a
+# valid account name) and PIN_WARN (the warning for an unusable pin; the content
+# of an invalid pin is never printed).
+find_pin() {
+  local d=$1 f line=''
+  PIN_FILE=
+  PIN_VALUE=
+  PIN_VALID=0
+  PIN_WARN=
+  while :; do
+    f="${d%/}/.claude-account"
+    if [ -L "$f" ]; then
+      PIN_FILE=$f
+      PIN_WARN="ignoring .claude-account at ${f//[[:cntrl:]]/}: symlinks are not allowed"
+      return 0
+    fi
+    if [ -f "$f" ]; then
+      PIN_FILE=$f
+      if [ ! -r "$f" ]; then
+        PIN_WARN="cannot read ${f//[[:cntrl:]]/}"
+        return 0
+      fi
+      { IFS= read -r line || true; } <"$f" 2>/dev/null || line=
+      trim "$line"
+      PIN_VALUE=$TRIMMED
+      if is_valid_name "$PIN_VALUE"; then
+        PIN_VALID=1
+      else
+        PIN_WARN="invalid account name in ${f//[[:cntrl:]]/}"
+      fi
+      return 0
+    fi
+    case $d in
+      '' | /) break ;;
+    esac
+    d=${d%/*}
+  done
+  return 0
+}
+
+# res_source_text <tilde|plain>: describes RES_SOURCE (and RES_ORIGIN).
+res_source_text() {
+  local file line
+  case $RES_SOURCE in
+    pin)
+      if [ "$1" = tilde ]; then file=$(tilde "$RES_ORIGIN"); else file=$RES_ORIGIN; fi
+      printf '%s' "pin $file"
+      ;;
+    env) printf '%s' CLAUDE_PM_ACCOUNT ;;
+    config)
+      file=${RES_ORIGIN%:*}
+      line=${RES_ORIGIN##*:}
+      if [ "$1" = tilde ]; then file=$(tilde "$file"); fi
+      printf '%s' "config $file line $line"
+      ;;
+    *) printf '%s' "$RES_SOURCE" ;;
+  esac
+}
+
+# res_check: sets RES_ERROR when the resolved account does not exist (rule 25).
+# A missing adopted target (broken) is not an error here; commands that start
+# processes check it.
+res_check() {
+  RES_ERROR=
+  [ "$RES_NAME" != main ] || return 0
+  case $(account_kind "$RES_NAME") in
+    none | other)
+      RES_ERROR="account '$RES_NAME' from $(res_source_text plain) does not exist"
+      ;;
+  esac
+  return 0
+}
+
+# resolve_account: the account without an explicit name. Sets RES_NAME,
+# RES_SOURCE (pin|env|config|fallback), RES_ORIGIN and RES_ERROR.
+resolve_account() {
+  RES_NAME=
+  RES_SOURCE=
+  RES_ORIGIN=
+  RES_ERROR=
+  find_pin "$PWD"
+  if [ -n "$PIN_FILE" ]; then
+    if [ "$PIN_VALID" = 1 ]; then
+      RES_NAME=$PIN_VALUE
+      RES_SOURCE=pin
+      RES_ORIGIN=$PIN_FILE
+      res_check
+      return 0
+    fi
+    warn "$PIN_WARN"
+  fi
+  trim "${CLAUDE_PM_ACCOUNT:-}"
+  if [ -n "$TRIMMED" ]; then
+    if is_valid_name "$TRIMMED"; then
+      RES_NAME=$TRIMMED
+      RES_SOURCE='env'
+      RES_ORIGIN=CLAUDE_PM_ACCOUNT
+      res_check
+      return 0
+    fi
+    warn "CLAUDE_PM_ACCOUNT: invalid account name '${TRIMMED//[[:cntrl:]]/}', ignoring"
+  fi
+  config_load
+  if [ -n "$CONFIG_DEFAULT" ]; then
+    RES_NAME=$CONFIG_DEFAULT
+    RES_SOURCE=config
+    RES_ORIGIN="$CONFIG_FILE:$CONFIG_DEFAULT_LINE"
+    res_check
+    return 0
+  fi
+  RES_NAME=main
+  RES_SOURCE=fallback
+  RES_ORIGIN=
+  return 0
+}
+
+# resolve_named <name>: an explicit name. Invalid: exit 2; missing: exit 1.
+resolve_named() {
+  require_account "$1"
+  RES_NAME=$1
+  RES_SOURCE=argument
+  RES_ORIGIN=
+  RES_ERROR=
+}
+
+# --- 8. execution (rules 26, 27, 28, 31, 37, 49) ----------------------------
+
+# parse_account_args <args...>: sets ARG_NAME (may be empty) and the array PASS.
+# The first argument is the account name unless it starts with '-'; a '--' right
+# after it (or in the first position) is dropped once; the rest passes through.
+parse_account_args() {
+  ARG_NAME=
+  PASS=()
+  if [ "$#" -gt 0 ]; then
+    case $1 in
+      -*) ;;
+      *)
+        ARG_NAME=$1
+        shift
+        ;;
+    esac
+  fi
+  if [ "${1:-}" = -- ]; then
+    shift
+  fi
+  PASS=("$@")
+}
+
+# warn_credentials <account>: rule 49. Names each variable, never its value.
+warn_credentials() {
+  local v
+  for v in CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_PROFILE \
+    CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY; do
+    if [ -n "${!v:-}" ]; then
+      warn "$v is set and takes precedence over the login of account '$1'"
+    fi
+  done
+  return 0
+}
+
+# warn_env <account>: the warnings of rules 27 and 49.
+warn_env() {
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${CLAUDE_PM_ACCOUNT:-}" ]; then
+    warn "ignoring CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR//[[:cntrl:]]/} set outside claude-pm; using account '$1'"
+  fi
+  warn_credentials "$1"
+}
+
+# prepare_launch <account>: warnings and the environment of the account
+# (rules 26, 27 and 49). A broken adopted account exits 1.
+prepare_launch() {
+  local n=$1 dir target
+  if [ "$n" != main ] && [ "$(account_kind "$n")" = broken ]; then
+    target=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || target=
+    die 1 "adopted directory for '$n' is missing: $target"
+  fi
+  warn_env "$n"
+  LAUNCH_ACCOUNT=$n
+  export CLAUDE_PM_ACCOUNT=$n
+  if [ "$n" = main ]; then
+    unset CLAUDE_CONFIG_DIR
+  else
+    dir=$(account_dir "$n") || die 1 "cannot enter the directory of account '$n'"
+    export CLAUDE_CONFIG_DIR=$dir
+  fi
+}
+
+# launch_claude <args...>: replaces the process by the claude found in PATH
+# (type -P ignores functions and aliases, also an exported one).
+launch_claude() {
+  local claude
+  claude=$(type -P claude 2>/dev/null) || claude=
+  [ -n "$claude" ] || die 1 "claude not found in PATH"
+  if [ -t 2 ]; then
+    printf '%s\n' "[claude-pm] account: $LAUNCH_ACCOUNT" >&2
+  fi
+  exec "$claude" "$@"
+}
+
+# resolve_for_launch <name>: the explicit name, or the resolved account (rule 25
+# makes a missing one exit 1).
+resolve_for_launch() {
+  if [ -n "$1" ]; then
+    resolve_named "$1"
+  else
+    resolve_account
+    if [ -n "$RES_ERROR" ]; then
+      die 1 "$RES_ERROR"
+    fi
+  fi
+}
+
+# --- 9. commands ------------------------------------------------------------
+
+cmd_help() {
+  cat <<'HELP'
+claude-pm - manage several Claude Code accounts
+
+Usage:
+  claude-pm                          run claude with the account resolved here
+  claude-pm <account> [args...]      run claude with that account
+  claude-pm <command> [args...]
+  claude-pm --version | -h | --help
+
+Accounts:
+  main                               your existing ~/.claude (never modified)
+  add <name> [--share]               create an account
+  adopt <name> <dir>                 use an existing config directory as an account
+  list, ls                           list accounts and their logins
+  remove, rm <name> [-y|--yes]       remove an account
+
+Running claude:
+  run [name] [--] [args...]          run claude as an account
+  login [name] [--] [args...]        claude auth login
+  logout [name] [--] [args...]       claude auth logout
+  status [name] [--] [args...]       claude auth status --text
+  exec <name> [--] <cmd> [args...]   run any command with the account's environment
+
+Choosing the account:
+  use <name>                         set the default account
+  pin <name>                         write .claude-account in this directory
+  unpin                              remove .claude-account from this directory
+  which, current [name]              show the account, login and where it comes from
+  env <name> [--shell sh|fish]       print shell code that selects the account
+  env --reset                        print shell code that clears the selection
+  share <name>                       link settings from ~/.claude into the account
+
+Setup and maintenance:
+  init <bash|zsh|fish> [--wrapper]   print shell completion (and a claude function)
+  doctor                             check the installation
+  update [--version X]               update claude-pm
+  uninstall [--purge] [-y|--yes]     remove claude-pm
+  help                               show this help
+
+Without an explicit name, the account is the first that matches:
+  1. a .claude-account file in this directory or any parent directory
+  2. the CLAUDE_PM_ACCOUNT environment variable
+  3. the default account set with 'claude-pm use'
+  4. main
+
+An account that does not exist is an error; it never falls through to the next
+rule. Any other first argument starting with '-' is passed to claude.
+
+Examples:
+  claude-pm add work --share         create the account 'work'
+  claude-pm login work               log in to it
+  claude-pm work                     start claude as 'work'
+  claude-pm work -- -p "hello"       pass arguments to claude
+  claude-pm use work                 make 'work' the default
+  claude-pm pin work                 use 'work' in this directory tree
+  claude-pm --continue               claude --continue with the resolved account
+
+Exit codes: 0 ok, 1 runtime error, 2 usage error.
+HELP
+}
+
+cmd_run() {
+  parse_account_args "$@"
+  resolve_for_launch "$ARG_NAME"
+  prepare_launch "$RES_NAME"
+  launch_claude ${PASS[@]+"${PASS[@]}"}
+}
+
+# auth_cmd <login|logout|status> <args...>
+auth_cmd() {
+  local sub=$1
+  shift
+  parse_account_args "$@"
+  resolve_for_launch "$ARG_NAME"
+  prepare_launch "$RES_NAME"
+  if [ "$sub" = status ]; then
+    launch_claude auth status --text ${PASS[@]+"${PASS[@]}"}
+  fi
+  launch_claude auth "$sub" ${PASS[@]+"${PASS[@]}"}
+}
+
+cmd_add() {
+  local name='' share=0 a
+  for a in "$@"; do
+    case $a in
+      --share) share=1 ;;
+      -*) die 2 "usage: claude-pm add <name> [--share]" ;;
+      *)
+        [ -z "$name" ] || die 2 "usage: claude-pm add <name> [--share]"
+        name=$a
+        ;;
+    esac
+  done
+  [ -n "$name" ] || die 2 "usage: claude-pm add <name> [--share]"
+  check_new_name "$name"
+  ensure_data_dir
+  mkdir -m 700 -- "$ACCOUNTS_DIR/$name" || die 1 "cannot create directory $ACCOUNTS_DIR/$name"
+  info "Created account '$name' at $(tilde "$ACCOUNTS_DIR/$name")"
+  if [ "$share" = 1 ]; then
+    share_links "$ACCOUNTS_DIR/$name"
+  fi
+  info "Next: claude-pm login $name"
+}
+
+# share_links <account dir>: symlinks the shared items from $HOME/.claude (always
+# that directory, never CLAUDE_CONFIG_DIR) into the account. Only items that exist
+# in the source and not yet at the destination (file, directory or dangling link).
+share_links() {
+  local dir=$1 item src linked=0
+  for item in $SHARE_ITEMS; do
+    src="$HOME/.claude/$item"
+    [ -e "$src" ] || continue
+    if [ -e "$dir/$item" ] || [ -L "$dir/$item" ]; then
+      continue
+    fi
+    ln -s -- "$src" "$dir/$item" || die 1 "cannot link $dir/$item"
+    info "Linked $item"
+    linked=1
+  done
+  if [ "$linked" = 0 ]; then
+    info "Nothing to share"
+  fi
+}
+
+cmd_share() {
+  [ "$#" -eq 1 ] || die 2 "usage: claude-pm share <name>"
+  local name=$1
+  [ "$name" != main ] || die 2 "the 'main' account is ~/.claude itself; there is nothing to share"
+  require_account "$name"
+  case $(account_kind "$name") in
+    dir) ;;
+    *) die 1 "account '$name' is adopted; claude-pm does not change adopted directories" ;;
+  esac
+  share_links "$ACCOUNTS_DIR/$name"
+}
+
+cmd_adopt() {
+  [ "$#" -eq 2 ] || die 2 "usage: claude-pm adopt <name> <dir>"
+  local name=$1 dir=$2 canon n other main_dir
+  check_new_name "$name"
+  [ -d "$dir" ] || die 1 "directory '${dir//[[:cntrl:]]/}' does not exist"
+  canon=$( (CDPATH='' cd -P -- "$dir" 2>/dev/null && pwd -P)) || die 1 "cannot enter directory '${dir//[[:cntrl:]]/}'"
+  main_dir=$(canon_path "$HOME/.claude")
+  if [ "$canon" = "$main_dir" ]; then
+    die 1 "$(tilde "$canon") is the directory of the 'main' account; it cannot be adopted"
+  fi
+  if [ "$canon" = "$(canon_path "$HOME")" ]; then
+    die 1 "$(tilde "$canon") is the home directory; adopting it would make login write the 'main' account's ~/.claude.json"
+  fi
+  case $main_dir in
+    "$canon"/*) die 1 "$(tilde "$canon") contains ~/.claude; it cannot be adopted" ;;
+  esac
+  case $canon in
+    "$DATA_DIR" | "$DATA_DIR"/*) die 1 "$(tilde "$canon") is inside the claude-pm data directory; it cannot be adopted" ;;
+  esac
+  while IFS= read -r n; do
+    [ "$(account_kind "$n")" = adopted ] || continue
+    other=$(account_dir "$n") || continue
+    [ "$other" != "$canon" ] || die 1 "$(tilde "$canon") is already adopted as account '$n'"
+  done < <(list_account_names)
+  ensure_data_dir
+  ln -s -- "$canon" "$ACCOUNTS_DIR/$name" || die 1 "cannot create $ACCOUNTS_DIR/$name"
+  info "Adopted $(tilde "$canon") as account '$name'"
+  info "Next: claude-pm login $name"
+}
+
+cmd_list() {
+  [ "$#" -eq 0 ] || die 2 "usage: claude-pm list"
+  resolve_account
+  config_load
+  local names=() logins=() dirs=() marks=()
+  local sv_source sv_origin n kind d i mark default_err='' foot='' legend='' w_name=7 w_login=5 only_main=1
+  local default_ok=0
+  names+=(main)
+  logins+=("$(read_login "$HOME/.claude.json")")
+  dirs+=("$(tilde "$HOME/.claude")")
+  while IFS= read -r n; do
+    kind=$(account_kind "$n")
+    names+=("$n")
+    only_main=0
+    case $kind in
+      broken)
+        logins+=('(missing directory)')
+        d=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || d=
+        dirs+=("$(tilde "$d") (adopted)")
+        ;;
+      adopted)
+        d=$(account_dir "$n") || d=$ACCOUNTS_DIR/$n
+        logins+=("$(read_login "$d/.claude.json")")
+        dirs+=("$(tilde "$d") (adopted)")
+        ;;
+      *)
+        logins+=("$(read_login "$ACCOUNTS_DIR/$n/.claude.json")")
+        dirs+=("$(tilde "$ACCOUNTS_DIR/$n")")
+        ;;
+    esac
+  done < <(list_account_names)
+
+  if [ -n "$CONFIG_DEFAULT" ]; then
+    if [ "$CONFIG_DEFAULT" = main ]; then
+      default_ok=1
+    else
+      case $(account_kind "$CONFIG_DEFAULT") in
+        none | other)
+          sv_source=$RES_SOURCE sv_origin=$RES_ORIGIN
+          RES_SOURCE=config
+          RES_ORIGIN="$CONFIG_FILE:$CONFIG_DEFAULT_LINE"
+          default_err="account '$CONFIG_DEFAULT' from $(res_source_text plain) does not exist"
+          RES_SOURCE=$sv_source RES_ORIGIN=$sv_origin
+          ;;
+        *) default_ok=1 ;;
+      esac
+    fi
+  fi
+
+  for ((i = 0; i < ${#names[@]}; i++)); do
+    mark=' '
+    if [ "$default_ok" = 1 ] && [ "${names[i]}" = "$CONFIG_DEFAULT" ]; then
+      mark='*'
+    fi
+    if [ -z "$RES_ERROR" ] && [ "${names[i]}" = "$RES_NAME" ]; then
+      mark="$mark>"
+    else
+      mark="$mark "
+    fi
+    marks+=("$mark")
+    [ "${#names[i]}" -le "$w_name" ] || w_name=${#names[i]}
+    [ "${#logins[i]}" -le "$w_login" ] || w_login=${#logins[i]}
+  done
+
+  printf '%s\n' "$(printf '%-2s %-*s  %-*s  %s' '' "$w_name" ACCOUNT "$w_login" LOGIN DIRECTORY)"
+  for ((i = 0; i < ${#names[@]}; i++)); do
+    printf '%s\n' "$(printf '%-2s %-*s  %-*s  %s' "${marks[i]}" "$w_name" "${names[i]}" "$w_login" "${logins[i]}" "${dirs[i]}")"
+  done
+
+  [ "$default_ok" = 0 ] || legend="* default account ($(tilde "$CONFIG_FILE"))"
+  if [ -z "$RES_ERROR" ]; then
+    [ -z "$legend" ] || legend="$legend   "
+    legend="${legend}> used here: $RES_NAME ($(res_source_text tilde))"
+  fi
+  foot=$legend
+  if [ -n "$default_err" ]; then
+    [ -z "$foot" ] || foot="$foot"$'\n'
+    foot="${foot}! $default_err"
+  fi
+  if [ -n "$RES_ERROR" ] && [ "$RES_ERROR" != "$default_err" ]; then
+    [ -z "$foot" ] || foot="$foot"$'\n'
+    foot="${foot}! $RES_ERROR"
+  fi
+  if [ "$only_main" = 1 ]; then
+    [ -z "$foot" ] || foot="$foot"$'\n'
+    foot="${foot}No accounts yet. Create one with: claude-pm add <name>"
+  fi
+  if [ -n "$foot" ]; then
+    printf '\n%s\n' "$foot"
+  fi
+}
+
+cmd_accounts() {
+  printf '%s\n' main
+  list_account_names
+}
+
+cmd_login() { auth_cmd login "$@"; }
+cmd_logout() { auth_cmd logout "$@"; }
+cmd_status() { auth_cmd status "$@"; }
+cmd_use() {
+  [ "$#" -eq 1 ] || die 2 "usage: claude-pm use <name>"
+  local n=$1
+  require_account "$n"
+  config_load
+  config_set_default "$n"
+  info "Default account: $n ($(tilde "$CONFIG_FILE"))"
+}
+
+cmd_pin() {
+  [ "$#" -eq 1 ] || die 2 "usage: claude-pm pin <name>"
+  local n=$1 f="${PWD%/}/.claude-account" tmp
+  require_account "$n"
+  if [ -L "$f" ]; then
+    die 1 "$f is a symlink; refusing to write through it (remove it first)"
+  fi
+  tmp=$(mktemp "${PWD%/}/.claude-account.XXXXXX" 2>/dev/null) || die 1 "cannot write $f"
+  if ! { printf '%s\n' "$n" >"$tmp" && chmod 644 "$tmp" && mv -f -- "$tmp" "$f"; } 2>/dev/null; then
+    rm -f -- "$tmp"
+    die 1 "cannot write $f"
+  fi
+  info "Pinned $n in $f"
+}
+
+cmd_unpin() {
+  [ "$#" -eq 0 ] || die 2 "usage: claude-pm unpin"
+  local f="${PWD%/}/.claude-account" parent
+  if [ -f "$f" ]; then
+    rm -f -- "$f" || die 1 "cannot remove $f"
+    info "Removed $f"
+    return 0
+  fi
+  err "no .claude-account in $PWD"
+  parent=${PWD%/*}
+  [ -n "$parent" ] || parent=/
+  if [ "$PWD" != / ]; then
+    find_pin "$parent"
+    if [ -n "$PIN_FILE" ]; then
+      printf '%s\n' "the account here comes from $PIN_FILE" >&2
+    fi
+  fi
+  exit 1
+}
+
+cmd_which() {
+  [ "$#" -le 1 ] || die 2 "usage: claude-pm which [name]"
+  local n login dir
+  if [ "$#" -eq 1 ]; then
+    resolve_named "$1"
+  else
+    resolve_account
+  fi
+  n=$RES_NAME
+  if [ -n "$RES_ERROR" ]; then
+    printf '%s\n' "account:   $n (does not exist)"
+    printf '%s\n' "source:    $(res_source_text plain)"
+    return 0
+  fi
+  if [ "$n" = main ]; then
+    login=$(read_login "$HOME/.claude.json")
+    # shellcheck disable=SC2088  # literal ~, as documented
+    dir='~/.claude (no CLAUDE_CONFIG_DIR)'
+  elif [ "$(account_kind "$n")" = broken ]; then
+    login='(missing directory)'
+    dir=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || dir=
+    dir="$dir (missing)"
+  else
+    dir=$(account_dir "$n") || dir=$ACCOUNTS_DIR/$n
+    login=$(read_login "$dir/.claude.json")
+  fi
+  printf '%s\n' "account:   $n"
+  printf '%s\n' "login:     $login"
+  printf '%s\n' "source:    $(res_source_text plain)"
+  printf '%s\n' "directory: $dir"
+}
+
+# sh_quote <s>: single-quoted for sh, with ' written as '\'' (section 9).
+sh_quote() {
+  local s=$1 out='' q="'" r
+  r="'\\''"
+  # Plain loop: the escaping of a pattern replacement differs between bash versions.
+  while :; do
+    case $s in
+      *"$q"*)
+        out=$out${s%%"$q"*}$r
+        s=${s#*"$q"}
+        ;;
+      *) break ;;
+    esac
+  done
+  printf "'%s'" "$out$s"
+}
+
+# fish_quote <s>: single-quoted for fish; \ becomes \\ and ' becomes \'.
+fish_quote() {
+  local s=$1 out='' c bs=\\ q="'"
+  while [ -n "$s" ]; do
+    c=${s:0:1}
+    s=${s:1}
+    case $c in
+      "$bs" | "$q") out=$out$bs$c ;;
+      *) out=$out$c ;;
+    esac
+  done
+  printf "'%s'" "$out"
+}
+
+# detect_shell: fish when the parent process is fish, otherwise sh (rule 43).
+detect_shell() {
+  local comm
+  comm=$(ps -o comm= -p "$PPID" 2>/dev/null) || comm=
+  comm=${comm##*/}
+  comm=${comm#-}
+  case $comm in
+    fish) printf '%s' fish ;;
+    *) printf '%s' sh ;;
+  esac
+}
+
+cmd_env() {
+  local usage="usage: claude-pm env <name> [--shell sh|fish] | env --reset [--shell sh|fish]"
+  local name='' reset=0 shell='' a
+  while [ "$#" -gt 0 ]; do
+    a=$1
+    shift
+    case $a in
+      --reset) reset=1 ;;
+      --shell)
+        [ "$#" -gt 0 ] || die 2 "$usage"
+        shell=$1
+        shift
+        ;;
+      --shell=*) shell=${a#--shell=} ;;
+      -*) die 2 "$usage" ;;
+      *)
+        [ -z "$name" ] || die 2 "$usage"
+        name=$a
+        ;;
+    esac
+  done
+  case $shell in
+    '' | sh | fish) ;;
+    *) die 2 "$usage" ;;
+  esac
+  if [ "$reset" = 1 ]; then
+    [ -z "$name" ] || die 2 "$usage"
+  else
+    [ -n "$name" ] || die 2 "$usage"
+  fi
+  local dir=
+  if [ "$reset" = 0 ]; then
+    require_account "$name"
+    if [ "$name" != main ]; then
+      if [ "$(account_kind "$name")" = broken ]; then
+        dir=$(readlink "$ACCOUNTS_DIR/$name" 2>/dev/null) || dir=
+        die 1 "adopted directory for '$name' is missing: $dir"
+      fi
+      dir=$(account_dir "$name") || die 1 "cannot enter the directory of account '$name'"
+    fi
+  fi
+  [ -n "$shell" ] || shell=$(detect_shell)
+  if [ "$shell" = fish ]; then
+    if [ "$reset" = 1 ]; then
+      printf '%s\n' "set -e CLAUDE_CONFIG_DIR" "set -e CLAUDE_PM_ACCOUNT"
+    else
+      if [ "$name" = main ]; then
+        printf '%s\n' "set -e CLAUDE_CONFIG_DIR"
+      else
+        printf '%s\n' "set -gx CLAUDE_CONFIG_DIR $(fish_quote "$dir")"
+      fi
+      printf '%s\n' "set -gx CLAUDE_PM_ACCOUNT $(fish_quote "$name")"
+    fi
+  elif [ "$reset" = 1 ]; then
+    printf '%s\n' "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT"
+  else
+    if [ "$name" = main ]; then
+      printf '%s\n' "unset CLAUDE_CONFIG_DIR"
+    else
+      printf '%s\n' "export CLAUDE_CONFIG_DIR=$(sh_quote "$dir")"
+    fi
+    printf '%s\n' "export CLAUDE_PM_ACCOUNT=$(sh_quote "$name")"
+  fi
+  if [ -t 1 ]; then
+    local arg=${name:---reset}
+    if [ "$shell" = fish ]; then
+      info "Use: claude-pm env $arg | source" >&2
+    else
+      info "Use: eval \"\$(claude-pm env $arg)\"" >&2
+    fi
+  fi
+}
+cmd_exec() {
+  local usage="usage: claude-pm exec <name> [--] <command> [args...]" cmd path
+  case ${1:-} in
+    '' | -*) die 2 "$usage" ;;
+  esac
+  local n=$1
+  shift
+  if [ "${1:-}" = -- ]; then
+    shift
+  fi
+  [ "$#" -gt 0 ] || die 2 "$usage"
+  resolve_named "$n"
+  cmd=$1
+  shift
+  case $cmd in
+    */*)
+      if [ -f "$cmd" ] && [ -x "$cmd" ]; then path=$cmd; else path=; fi
+      ;;
+    *) path=$(type -P -- "$cmd" 2>/dev/null) || path= ;;
+  esac
+  [ -n "$path" ] || die 1 "command not found: ${cmd//[[:cntrl:]]/}"
+  prepare_launch "$RES_NAME"
+  exec "$path" "$@"
+}
+# logout_account <name>: rule 39 step 2. `claude auth logout` runs as a child
+# process for the account directory; a failure or a missing claude only warns.
+logout_account() {
+  local n=$1 dir claude
+  dir=$(account_dir "$n") || return 0
+  claude=$(type -P claude 2>/dev/null) || claude=
+  if [ -z "$claude" ]; then
+    warn "claude not found; skipped logout for '$n'"
+    return 0
+  fi
+  if ! (
+    export CLAUDE_CONFIG_DIR=$dir CLAUDE_PM_ACCOUNT=$n
+    "$claude" auth logout >/dev/null </dev/null
+  ); then
+    warn "logout failed for '$n'"
+  fi
+  return 0
+}
+
+cmd_remove() {
+  local usage="usage: claude-pm remove <name> [-y|--yes]" name='' yes=0 a ans='' target p
+  for a in "$@"; do
+    case $a in
+      -y | --yes) yes=1 ;;
+      -*) die 2 "$usage" ;;
+      *)
+        [ -z "$name" ] || die 2 "$usage"
+        name=$a
+        ;;
+    esac
+  done
+  [ -n "$name" ] || die 2 "$usage"
+  [ "$name" != main ] || die 2 "the 'main' account is ~/.claude itself; claude-pm does not remove it"
+  require_account "$name"
+  p="${ACCOUNTS_DIR:?}/$name"
+  config_load
+  case $(account_kind "$name") in
+    adopted | broken)
+      target=$(readlink "$p" 2>/dev/null) || target=
+      rm -f -- "$p" || die 1 "cannot remove $p"
+      info "Removed account '$name'; kept the adopted directory $target"
+      ;;
+    dir)
+      if [ "$yes" = 0 ]; then
+        printf '%s' "Delete account '$name' and $(tilde "$p")? [y/N] " >&2
+        read -r ans || ans=
+        case $ans in
+          y | Y) ;;
+          *)
+            info "Cancelled"
+            return 0
+            ;;
+        esac
+      fi
+      logout_account "$name"
+      rm -rf -- "$p" || die 1 "cannot remove $p"
+      [ ! -e "$p" ] && [ ! -L "$p" ] || die 1 "cannot remove $p"
+      info "Removed account '$name' and $(tilde "$p")"
+      ;;
+  esac
+  if [ "$CONFIG_DEFAULT" = "$name" ]; then
+    config_unset_default
+    warn "'$name' was the default account; the default is now main"
+  fi
+  return 0
+}
+# --- doctor (rules 50 to 52) ---
+
+# doc_line <ok|warn|FAIL> <text>: one report line; counts the FAILs.
+doc_line() {
+  local tag=$1 color='' reset=${C_OUT_RESET:-}
+  case $tag in
+    ok) color=${C_OUT_GREEN:-} ;;
+    warn) color=${C_OUT_YELLOW:-} ;;
+    FAIL)
+      color=${C_OUT_RED:-}
+      DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
+      ;;
+  esac
+  printf '%s\n' "${color}[$tag]${reset}$(printf '%*s' $((5 - ${#tag})) '') $2"
+}
+
+# doc_warns <text>: one warn line per line of the collected warnings.
+doc_warns() {
+  local l
+  while IFS= read -r l; do
+    [ -z "$l" ] || doc_line warn "$l"
+  done <<EOT
+$1
+EOT
+}
+
+# doc_claude_version <claude>: first line of `claude --version`, no control characters.
+doc_claude_version() {
+  local out
+  out=$("$1" --version 2>&1 </dev/null) || true
+  out=${out%%$'\n'*}
+  printf '%s' "${out//[[:cntrl:]]/}"
+}
+
+# doc_data: item 5, the data directory.
+doc_data() {
+  local d=$DATA_DIR t
+  t=$(tilde "$d")
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+    doc_line ok "data: $t (not created yet)"
+  elif [ ! -d "$d" ]; then
+    doc_line FAIL "data: $t is not a directory"
+  elif [ ! -r "$d" ] || [ ! -x "$d" ]; then
+    doc_line FAIL "data: $t is not readable"
+  elif [ ! -w "$d" ]; then
+    doc_line FAIL "data: $t is not writable"
+  else
+    doc_line ok "data: $t"
+  fi
+}
+
+# doc_accounts: item 7.
+doc_accounts() {
+  local n kind target e name
+  doc_line ok "account main: ~/.claude"
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    kind=$(account_kind "$n")
+    case $kind in
+      adopted)
+        target=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || target=
+        doc_line ok "account $n: adopted, $target"
+        ;;
+      broken)
+        target=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || target=
+        doc_line FAIL "account $n: adopted directory is missing: $target"
+        ;;
+      *) doc_line ok "account $n: $(tilde "$ACCOUNTS_DIR/$n")" ;;
+    esac
+  done < <(list_account_names)
+  for e in "$ACCOUNTS_DIR"/* "$ACCOUNTS_DIR"/.[!.]* "$ACCOUNTS_DIR"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    name=${e##*/}
+    if is_valid_name "$name" && ! is_reserved "$name"; then
+      case $(account_kind "$name") in
+        other) ;;
+        *) continue ;;
+      esac
+    fi
+    doc_line warn "ignored entry in accounts/: ${name//[[:cntrl:]]/}"
+  done
+}
+
+# doc_old_data: item 9 (rule 51).
+doc_old_data() {
+  local old=$HOME/.claude-pm/accounts s sub
+  [ -d "$old" ] || return 0
+  doc_line warn "found data of an older version in ~/.claude-pm/accounts; move each account with adopt:"
+  for s in "$old"/*; do
+    [ -d "$s" ] || continue
+    sub=${s##*/}
+    sub=${sub//[[:cntrl:]]/}
+    printf '%s\n' "        claude-pm adopt $(doc_adopt_name "$sub") ~/.claude-pm/accounts/$sub"
+  done
+}
+
+# doc_adopt_name <sub>: the folder name when it is a usable account name, else <name>.
+doc_adopt_name() {
+  if is_valid_name "$1" && ! is_reserved "$1"; then
+    printf '%s' "$1"
+  else
+    printf '%s' '<name>'
+  fi
+}
+
+cmd_doctor() {
+  [ "$#" -eq 0 ] || die 2 "usage: claude-pm doctor"
+  DOCTOR_FAILS=0
+  local claude ver res_warns used env_warns dk wsl=0
+
+  doc_line ok "claude-pm $VERSION ($SELF)"
+
+  claude=$(type -P claude 2>/dev/null) || claude=
+  if [ -z "$claude" ]; then
+    doc_line FAIL "claude: not found in PATH"
+  else
+    ver=$(doc_claude_version "$claude")
+    doc_line ok "claude: $claude (${ver:-no version output})"
+    if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -q icrosoft /proc/version 2>/dev/null; then
+      wsl=1
+    fi
+    case $claude in
+      /mnt/*)
+        if [ "$wsl" = 1 ]; then
+          doc_line warn "this is the Windows claude; install Claude Code inside WSL"
+        fi
+        ;;
+    esac
+  fi
+
+  WARN_COLLECT=1
+  WARN_LINES=
+  config_load
+  WARN_COLLECT=0
+  if [ -e "$CONFIG_FILE" ]; then
+    doc_line ok "config: $(tilde "$CONFIG_FILE")"
+  else
+    doc_line ok "config: $(tilde "$CONFIG_FILE") (not found)"
+  fi
+  doc_warns "$WARN_LINES"
+  dk=main
+  [ -z "$CONFIG_DEFAULT" ] || [ "$CONFIG_DEFAULT" = main ] || dk=$(account_kind "$CONFIG_DEFAULT")
+  if [ -z "$CONFIG_DEFAULT" ]; then
+    doc_line ok "default account: none set (main is used)"
+  else
+    case $dk in
+      none | other) doc_line warn "default account '$CONFIG_DEFAULT' does not exist" ;;
+      *) doc_line ok "default account: $CONFIG_DEFAULT" ;;
+    esac
+  fi
+
+  WARN_COLLECT=1
+  WARN_LINES=
+  resolve_account
+  res_warns=$WARN_LINES
+  WARN_LINES=
+  warn_env "$RES_NAME"
+  env_warns=$WARN_LINES
+  WARN_COLLECT=0
+
+  doc_data
+  if [ -n "$env_warns" ]; then
+    doc_warns "$env_warns"
+  else
+    doc_line ok "environment: no variable overrides the account login"
+  fi
+  doc_accounts
+
+  doc_warns "$res_warns"
+  used="account used here: $RES_NAME (source: $(res_source_text tilde))"
+  if [ -n "$RES_ERROR" ]; then
+    doc_line warn "$RES_ERROR"
+  else
+    doc_line ok "$used"
+  fi
+
+  doc_old_data
+  [ "$DOCTOR_FAILS" -eq 0 ] || exit 1
+  return 0
+}
+# --- update and uninstall (rules 53 to 63) ---
+
+# download <url> <out>: uses DL_TOOL (curl or wget). Returns 0, 4 when the
+# server says "not found" (curl 22, wget 8) or 1 for any other failure.
+download() {
+  local url=$1 out=$2 rc=0
+  if [ "$DL_TOOL" = curl ]; then
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$out" "$url" 2>/dev/null || rc=$?
+    [ "$rc" != 22 ] || return 4
+  else
+    wget -q -O "$out" "$url" 2>/dev/null || rc=$?
+    [ "$rc" != 8 ] || return 4
+  fi
+  [ "$rc" = 0 ] || return 1
+  return 0
+}
+
+# release_version <file>: the VERSION of a claude-pm executable; empty when none.
+release_version() {
+  local v
+  v=$(sed -n 's/^readonly VERSION="\([0-9][0-9.]*\)"$/\1/p' "$1") || v=
+  printf '%s' "${v%%$'\n'*}"
+}
+
+upd_cleanup() {
+  [ -z "${UPD_TMP:-}" ] || rm -f -- "$UPD_TMP" "$UPD_TMP.sha256"
+  return 0
+}
+
+cmd_update() {
+  local usage="usage: claude-pm update [--version X]" want='' a re dir target
+  re='^v?([0-9]+\.[0-9]+\.[0-9]+)$'
+  while [ "$#" -gt 0 ]; do
+    a=$1
+    shift
+    case $a in
+      --version=*) want=${a#--version=} ;;
+      --version)
+        [ "$#" -gt 0 ] || die 2 "$usage"
+        want=$1
+        shift
+        ;;
+      *) die 2 "$usage" ;;
+    esac
+    [[ $want =~ $re ]] || die 2 "invalid version '${want//[[:cntrl:]]/}'; expected X.Y.Z or vX.Y.Z"
+    want=${BASH_REMATCH[1]}
+  done
+  if [ -L "$SELF" ]; then
+    target=$(readlink "$SELF" 2>/dev/null) || target=
+    die 1 "this claude-pm is a symlink to $target; it was not installed by install.sh. Update it from its source."
+  fi
+  dir=${SELF%/*}
+  [ -n "$dir" ] || dir=/
+  [ -w "$dir" ] || die 1 "cannot write to $dir"
+  if [ -n "$(type -P curl 2>/dev/null)" ]; then
+    DL_TOOL=curl
+  elif [ -n "$(type -P wget 2>/dev/null)" ]; then
+    DL_TOOL=wget
+  else
+    die 1 "update needs curl or wget"
+  fi
+  [ -n "$(type -P sha256sum 2>/dev/null)" ] || die 1 "update needs sha256sum"
+
+  local base url rc=0 line sum have new
+  if [ -n "$want" ]; then
+    base="$RELEASES_URL/download/v$want"
+  else
+    base="$RELEASES_URL/latest/download"
+  fi
+  UPD_TMP=$(mktemp "$dir/.claude-pm.update.XXXXXX") || die 1 "cannot create a temporary file in $dir"
+  trap upd_cleanup EXIT
+  : >"$UPD_TMP.sha256" || die 1 "cannot create a temporary file in $dir"
+
+  for url in "$base/claude-pm.sha256" "$base/claude-pm"; do
+    rc=0
+    if [ "$url" = "$base/claude-pm" ]; then
+      download "$url" "$UPD_TMP" || rc=$?
+    else
+      download "$url" "$UPD_TMP.sha256" || rc=$?
+    fi
+    if [ "$rc" = 4 ] && [ -n "$want" ]; then
+      die 1 "version v$want not found"
+    elif [ "$rc" != 0 ]; then
+      die 1 "could not download $url"
+    fi
+  done
+
+  line=
+  IFS= read -r line <"$UPD_TMP.sha256" || true
+  sum=${line%%[[:space:]]*}
+  sum=$(printf '%s' "$sum" | tr 'A-F' 'a-f')
+  re='^[0-9a-f]{64}$'
+  [[ $sum =~ $re ]] || die 1 "invalid checksum file from $base/claude-pm.sha256; nothing was changed"
+  have=$(sha256sum -- "$UPD_TMP") || die 1 "sha256sum failed; nothing was changed"
+  have=${have%%[[:space:]]*}
+  [ "$have" = "$sum" ] || die 1 "checksum mismatch; nothing was changed"
+
+  new=$(release_version "$UPD_TMP")
+  [ -n "$new" ] || die 1 "downloaded file is not a claude-pm release"
+  if [ "$new" = "$VERSION" ]; then
+    info "claude-pm is already up to date ($VERSION)"
+    return 0
+  fi
+  chmod 755 "$UPD_TMP" || die 1 "cannot make the update executable"
+  mv -f -- "$UPD_TMP" "$SELF" || die 1 "cannot replace $SELF"
+  info "claude-pm updated: $VERSION -> $new"
+}
+
+# purge_path <path>: removes a claude-pm directory by its logical path; a
+# symlink is removed alone and its target is kept (rule 63).
+purge_path() {
+  local p=$1 target
+  case $p in
+    */claude-pm) ;;
+    *) die 1 "refusing to remove $p" ;;
+  esac
+  [ "$p" != "$HOME" ] && [ "$p" != /claude-pm ] || die 1 "refusing to remove $p"
+  if [ -L "$p" ]; then
+    target=$(readlink "$p" 2>/dev/null) || target=
+    rm -f -- "$p" || die 1 "cannot remove $p"
+    info "Removed symlink $(tilde "$p"); kept its target $target"
+  elif [ -e "$p" ]; then
+    rm -rf -- "$p" || die 1 "cannot remove $p"
+    [ ! -e "$p" ] && [ ! -L "$p" ] || die 1 "cannot remove $p"
+    info "Removed $(tilde "$p")"
+  fi
+}
+
+# uninstall_self: removes the executable (a symlink is removed alone).
+uninstall_self() {
+  local target
+  if [ -L "$SELF" ]; then
+    target=$(readlink "$SELF" 2>/dev/null) || target=
+    rm -f -- "$SELF" || die 1 "cannot remove $SELF"
+    info "Removed symlink $SELF; kept its target $target"
+  else
+    rm -f -- "$SELF" || die 1 "cannot remove $SELF"
+    info "Removed $SELF"
+  fi
+}
+
+cmd_uninstall() {
+  local usage="usage: claude-pm uninstall [--purge] [-y|--yes]" purge=0 yes=0 a dir ans='' n=0 p logical_data word
+  for a in "$@"; do
+    case $a in
+      --purge) purge=1 ;;
+      -y | --yes) yes=1 ;;
+      *) die 2 "$usage" ;;
+    esac
+  done
+  [ "$purge" = 1 ] || [ "$yes" = 0 ] || die 2 "$usage"
+  dir=${SELF%/*}
+  [ -n "$dir" ] || dir=/
+  [ -w "$dir" ] || die 1 "cannot write to $dir"
+
+  if [ "$purge" = 0 ]; then
+    uninstall_self
+    for p in "$CONFIG_DIR" "$DATA_DIR"; do
+      if [ -e "$p" ] || [ -L "$p" ]; then
+        info "Kept $(tilde "$p")"
+      fi
+    done
+    info "Remove the 'claude-pm init' line and the PATH line from your shell startup file."
+    return 0
+  fi
+
+  logical_data="$(xdg_base XDG_DATA_HOME .local/share)/claude-pm"
+  while IFS= read -r p; do
+    [ "$(account_kind "$p")" != dir ] || n=$((n + 1))
+  done < <(list_account_names)
+  word=accounts
+  [ "$n" != 1 ] || word=account
+  if [ "$yes" = 0 ]; then
+    printf '%s' "Log out of $n $word and delete $(tilde "$CONFIG_DIR") and $(tilde "$logical_data")? [y/N] " >&2
+    read -r ans || ans=
+    case $ans in
+      y | Y) ;;
+      *)
+        info "Cancelled"
+        return 0
+        ;;
+    esac
+  fi
+  while IFS= read -r p; do
+    [ "$(account_kind "$p")" != dir ] || logout_account "$p"
+  done < <(list_account_names)
+  purge_path "$logical_data"
+  purge_path "$CONFIG_DIR"
+  uninstall_self
+  info "Remove the 'claude-pm init' line and the PATH line from your shell startup file."
+}
+
+cmd_init() {
+  local usage="usage: claude-pm init <bash|zsh|fish> [--wrapper]"
+  local shell='' wrapper=0 a
+  while [ "$#" -gt 0 ]; do
+    a=$1
+    shift
+    case $a in
+      --wrapper) wrapper=1 ;;
+      bash | zsh | fish)
+        [ -z "$shell" ] || die 2 "$usage"
+        shell=$a
+        ;;
+      *) die 2 "$usage" ;;
+    esac
+  done
+  [ -n "$shell" ] || die 2 "$usage"
+  "init_$shell" "$wrapper"
+  if [ -t 1 ]; then
+    local w=''
+    [ "$wrapper" = 0 ] || w=' --wrapper'
+    if [ "$shell" = fish ]; then
+      info "Add to ~/.config/fish/config.fish: claude-pm init fish$w | source" >&2
+    else
+      local rc=.bashrc
+      [ "$shell" = bash ] || rc=.zshrc
+      info "Add to ~/$rc: eval \"\$(claude-pm init $shell$w)\"" >&2
+    fi
+    [ "$wrapper" = 1 ] || info "Add --wrapper to also define a claude function that runs claude-pm" >&2
+  fi
+}
+
+# --- 10. init generators (rules 45 to 47) ---
+# The code is printed from quoted heredocs: nothing is expanded here.
+
+init_bash() {
+  cat <<'EOF'
+_claude_pm() {
+  local cur=${COMP_WORDS[COMP_CWORD]:-} cmd=${COMP_WORDS[1]:-} prev=${COMP_WORDS[COMP_CWORD-1]:-} words
+  local IFS=$' \t\n'
+  COMPREPLY=()
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    words="run add adopt login logout status list ls use pin unpin which current env exec share remove rm doctor init update uninstall help $(command claude-pm __accounts 2>/dev/null)"
+    COMPREPLY=($(compgen -W "$words" -- "$cur"))
+    return 0
+  fi
+  if [ "$cmd" = env ] && [ "$prev" = --shell ]; then
+    COMPREPLY=($(compgen -W "sh fish" -- "$cur"))
+    return 0
+  fi
+  case $cmd in
+    run | login | logout | status | use | pin | which | current | env | exec | share | remove | rm)
+      if [ "$COMP_CWORD" -eq 2 ]; then
+        words=$(command claude-pm __accounts 2>/dev/null)
+        COMPREPLY=($(compgen -W "$words" -- "$cur"))
+      fi
+      ;;
+    adopt)
+      if [ "$COMP_CWORD" -eq 3 ]; then
+        local IFS=$'\n'
+        COMPREPLY=($(compgen -d -- "$cur"))
+      fi
+      ;;
+    init)
+      if [ "$COMP_CWORD" -eq 2 ]; then
+        COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur"))
+      fi
+      ;;
+  esac
+  return 0
+}
+complete -o filenames -F _claude_pm claude-pm
+EOF
+  if [ "$1" = 1 ]; then
+    cat <<'EOF'
+function claude { command claude-pm run -- "$@"; }
+EOF
+  fi
+}
+
+init_zsh() {
+  cat <<'EOF'
+_claude-pm() {
+  local -a subs accts shells
+  local cmd
+  if (( CURRENT == 2 )); then
+    subs=(
+      'run:run claude as an account'
+      'add:create an account'
+      'adopt:use an existing directory as an account'
+      'login:claude auth login'
+      'logout:claude auth logout'
+      'status:claude auth status'
+      'list:list accounts'
+      'ls:list accounts'
+      'use:set the default account'
+      'pin:pin an account to this directory'
+      'unpin:remove the pin'
+      'which:show the resolved account'
+      'current:show the resolved account'
+      'env:print shell code that selects an account'
+      'exec:run a command with an account'
+      'share:link settings into an account'
+      'remove:remove an account'
+      'rm:remove an account'
+      'doctor:check the installation'
+      'init:print shell integration'
+      'update:update claude-pm'
+      'uninstall:remove claude-pm'
+      'help:show help'
+    )
+    _describe -t commands 'claude-pm command' subs
+    accts=(${(f)"$(command claude-pm __accounts 2>/dev/null)"})
+    (( $#accts )) && _describe -t accounts 'account' accts
+    return 0
+  fi
+  cmd=$words[2]
+  if [[ $cmd == env && $words[CURRENT-1] == --shell ]]; then
+    shells=(sh fish)
+    _describe -t shells 'shell' shells
+    return 0
+  fi
+  case $cmd in
+    run|login|logout|status|use|pin|which|current|env|exec|share|remove|rm)
+      if (( CURRENT == 3 )); then
+        accts=(${(f)"$(command claude-pm __accounts 2>/dev/null)"})
+        (( $#accts )) && _describe -t accounts 'account' accts
+      fi
+      ;;
+    adopt)
+      (( CURRENT == 4 )) && _files -/
+      ;;
+    init)
+      if (( CURRENT == 3 )); then
+        shells=(bash zsh fish)
+        _describe -t shells 'shell' shells
+      fi
+      ;;
+  esac
+  return 0
+}
+(( $+functions[compdef] )) && compdef _claude-pm claude-pm
+EOF
+  if [ "$1" = 1 ]; then
+    cat <<'EOF'
+function claude { command claude-pm run -- "$@"; }
+EOF
+  fi
+}
+
+init_fish() {
+  cat <<'EOF'
+function __claude_pm_at
+    set -l n $argv[1]
+    set -l t (commandline -opc)
+    test (count $t) -eq $n; or return 1
+    contains -- $t[2] $argv[2..-1]
+end
+function __claude_pm_after_shell
+    set -l t (commandline -opc)
+    test (count $t) -ge 3; or return 1
+    test "$t[2]" = env; or return 1
+    test "$t[-1]" = --shell
+end
+complete -c claude-pm -f
+complete -c claude-pm -n __fish_use_subcommand -a 'run add adopt login logout status list ls use pin unpin which current env exec share remove rm doctor init update uninstall help'
+complete -c claude-pm -n __fish_use_subcommand -a '(command claude-pm __accounts 2>/dev/null)'
+complete -c claude-pm -n '__claude_pm_at 2 run login logout status use pin which current env exec share remove rm' -a '(command claude-pm __accounts 2>/dev/null)'
+complete -c claude-pm -n '__claude_pm_at 3 adopt' -a '(__fish_complete_directories (commandline -ct))'
+complete -c claude-pm -n '__claude_pm_at 2 init' -a 'bash zsh fish'
+complete -c claude-pm -n __claude_pm_after_shell -a 'sh fish'
+EOF
+  if [ "$1" = 1 ]; then
+    cat <<'EOF'
+function claude; command claude-pm run -- $argv; end
+EOF
+  fi
+}
+
+# --- 11. main ---------------------------------------------------------------
+
+main() {
+  check_platform
+  set_self "${0:-claude-pm}"
+  if [ -z "${HOME:-}" ]; then
+    die 1 "HOME is not set"
+  fi
+  setup_colors
+  init_paths
+
+  if [ "$#" -eq 0 ]; then
+    cmd_run
+    return
+  fi
+
+  local first=$1
+  shift
+  case $first in
+    -h | --help | help) cmd_help ;;
+    --version) info "claude-pm $VERSION" ;;
+    run) cmd_run "$@" ;;
+    add) cmd_add "$@" ;;
+    adopt) cmd_adopt "$@" ;;
+    login) cmd_login "$@" ;;
+    logout) cmd_logout "$@" ;;
+    status) cmd_status "$@" ;;
+    list | ls) cmd_list "$@" ;;
+    use) cmd_use "$@" ;;
+    pin) cmd_pin "$@" ;;
+    unpin) cmd_unpin "$@" ;;
+    which | current) cmd_which "$@" ;;
+    env) cmd_env "$@" ;;
+    exec) cmd_exec "$@" ;;
+    share) cmd_share "$@" ;;
+    remove | rm) cmd_remove "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    init) cmd_init "$@" ;;
+    update) cmd_update "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    __accounts) cmd_accounts "$@" ;;
+    -*) cmd_run "$first" "$@" ;;
+    main) cmd_run "$first" "$@" ;;
+    *)
+      if is_valid_name "$first" && ! is_reserved "$first"; then
+        case $(account_kind "$first") in
+          none | other) ;;
+          *)
+            cmd_run "$first" "$@"
+            return
+            ;;
+        esac
+      fi
+      die 2 "unknown command or account: '${first//[[:cntrl:]]/}' (see: claude-pm help, claude-pm list)"
+      ;;
+  esac
+}
+
+main "$@"
