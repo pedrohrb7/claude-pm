@@ -89,7 +89,8 @@ test_env_sh_output() {
   assert_code 0
   assert_no_err
   assert_out_eq "export CLAUDE_CONFIG_DIR='$ENV_ACC/work'
-export CLAUDE_PM_ACCOUNT='work'"
+export CLAUDE_PM_ACCOUNT='work'
+unset CLAUDE_PM_CHOSEN"
 }
 
 test_env_fish_output() {
@@ -99,35 +100,39 @@ test_env_fish_output() {
   assert_code 0
   assert_no_err
   assert_out_eq "set -gx CLAUDE_CONFIG_DIR '$ENV_ACC/work'
-set -gx CLAUDE_PM_ACCOUNT 'work'"
+set -gx CLAUDE_PM_ACCOUNT 'work'
+set -e CLAUDE_PM_CHOSEN 2>/dev/null; or true"
 }
 
 test_env_main_sh() {
   cli env main --shell sh
   assert_code 0
   assert_out_eq "unset CLAUDE_CONFIG_DIR
-export CLAUDE_PM_ACCOUNT='main'"
+export CLAUDE_PM_ACCOUNT='main'
+unset CLAUDE_PM_CHOSEN"
 }
 
 test_env_main_fish() {
   cli env --shell fish main
   assert_code 0
-  assert_out_eq "set -e CLAUDE_CONFIG_DIR
-set -gx CLAUDE_PM_ACCOUNT 'main'"
+  assert_out_eq "set -e CLAUDE_CONFIG_DIR 2>/dev/null; or true
+set -gx CLAUDE_PM_ACCOUNT 'main'
+set -e CLAUDE_PM_CHOSEN 2>/dev/null; or true"
 }
 
 test_env_reset_sh() {
   cli env --reset --shell sh
   assert_code 0
   assert_no_err
-  assert_out_eq "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT"
+  assert_out_eq "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT CLAUDE_PM_CHOSEN"
 }
 
 test_env_reset_fish() {
   cli env --reset --shell fish
   assert_code 0
-  assert_out_eq "set -e CLAUDE_CONFIG_DIR
-set -e CLAUDE_PM_ACCOUNT"
+  assert_out_eq "set -e CLAUDE_CONFIG_DIR 2>/dev/null; or true
+set -e CLAUDE_PM_ACCOUNT 2>/dev/null; or true
+set -e CLAUDE_PM_CHOSEN 2>/dev/null; or true"
 }
 
 test_env_option_order() {
@@ -256,7 +261,7 @@ test_env_other_shell_is_sh() {
   assert_out_has "export CLAUDE_PM_ACCOUNT='work'"
   env_fake_ps -bash
   cli env --reset
-  assert_out_eq "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT"
+  assert_out_eq "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT CLAUDE_PM_CHOSEN"
 }
 
 test_env_ps_failure_falls_back_to_sh() {
@@ -382,4 +387,71 @@ test_env_hint_fish_on_tty() {
   run_tty "$REPO/bin/claude-pm" env work --shell fish
   assert_code 0
   assert_out_has "Use: claude-pm env work | source"
+}
+
+# --- the inherited-choice marker (rule 44) ---
+
+# env_chosen_sh <shell path> <name-or---reset>: CLAUDE_PM_CHOSEN after the eval.
+env_chosen_sh() {
+  local sh=$1 flag=-c
+  shift
+  case ${sh##*/} in zsh) flag=-fc ;; esac
+  PROBE_CLI=$REPO/bin/claude-pm PROBE_ARGS=$* "$sh" "$flag" '
+    CLAUDE_PM_CHOSEN=before CLAUDE_PM_ACCOUNT=before
+    export CLAUDE_PM_CHOSEN CLAUDE_PM_ACCOUNT
+    eval "$("$PROBE_CLI" env $PROBE_ARGS)"
+    printf "%s" "${CLAUDE_PM_CHOSEN-<unset>}"
+  '
+}
+
+# env_chosen_fish <fish path> <name-or---reset>: CLAUDE_PM_CHOSEN after the eval; fails the test on any stderr.
+env_chosen_fish() {
+  local sh=$1 errf
+  shift
+  errf=$TEST_ROOT/fisherr\ $TEST_N
+  PROBE_CLI=$REPO/bin/claude-pm PROBE_ARGS=$* "$sh" -c '
+    set -gx CLAUDE_PM_CHOSEN before
+    set -gx CLAUDE_PM_ACCOUNT before
+    eval $PROBE_CLI env $PROBE_ARGS | source
+    if set -q CLAUDE_PM_CHOSEN
+      printf "%s" "$CLAUDE_PM_CHOSEN"
+    else
+      printf "<unset>"
+    end
+  ' 2>"$errf"
+  [ ! -s "$errf" ] || fail "fish printed to stderr: $(<"$errf")"
+}
+
+test_env_clears_chosen_in_sh_and_bash() {
+  local sh a got
+  cli add work
+  for sh in "$SANDBOX_BIN/sh" "$BASH_UNDER_TEST"; do
+    for a in work main --reset; do
+      got=$(env_chosen_sh "$sh" "$a")
+      [ "$got" = "<unset>" ] || fail "${sh##*/} env $a left CLAUDE_PM_CHOSEN=[$got]"
+    done
+  done
+}
+
+test_env_clears_chosen_in_zsh() {
+  need_shell zsh
+  local a got
+  cli add work
+  for a in work main --reset; do
+    got=$(env_chosen_sh "$NEED_SHELL_PATH" "$a")
+    [ "$got" = "<unset>" ] || fail "zsh env $a left CLAUDE_PM_CHOSEN=[$got]"
+  done
+}
+
+test_env_clears_chosen_in_fish_without_noise() {
+  need_shell fish
+  local a got
+  cli add work
+  for a in work main --reset; do
+    got=$(env_chosen_fish "$NEED_SHELL_PATH" "$a")
+    [ "$got" = "<unset>" ] || fail "fish env $a left CLAUDE_PM_CHOSEN=[$got]"
+  done
+  # the variable absent: set -e must stay silent
+  PROBE_CLI=$REPO/bin/claude-pm "$NEED_SHELL_PATH" -c 'eval $PROBE_CLI env work | source' 2>"$TEST_ROOT/fisherr2" || true
+  [ ! -s "$TEST_ROOT/fisherr2" ] || fail "fish printed to stderr: $(<"$TEST_ROOT/fisherr2")"
 }

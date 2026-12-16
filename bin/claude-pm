@@ -4,7 +4,7 @@ set -euo pipefail
 
 # --- 1. constants -----------------------------------------------------------
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 readonly RELEASES_URL="https://github.com/pedrohrb7/claude-pm/releases"
 readonly SHARE_ITEMS="CLAUDE.md settings.json keybindings.json agents commands skills output-styles hooks templates"
 readonly NAME_RE='^[abcdefghijklmnopqrstuvwxyz0123456789][abcdefghijklmnopqrstuvwxyz0123456789_-]{0,39}$'
@@ -466,9 +466,10 @@ res_source_text() {
   case $RES_SOURCE in
     pin)
       if [ "$1" = tilde ]; then file=$(tilde "$RES_ORIGIN"); else file=$RES_ORIGIN; fi
-      printf '%s' "pin $file"
+      printf '%s' "pin ${file//[[:cntrl:]]/}"
       ;;
     env) printf '%s' CLAUDE_PM_ACCOUNT ;;
+    inherited) printf '%s' 'chosen by name in a parent claude-pm' ;;
     config)
       file=${RES_ORIGIN%:*}
       line=${RES_ORIGIN##*:}
@@ -487,19 +488,47 @@ res_check() {
   [ "$RES_NAME" != main ] || return 0
   case $(account_kind "$RES_NAME") in
     none | other)
-      RES_ERROR="account '$RES_NAME' from $(res_source_text plain) does not exist"
+      if [ "$RES_SOURCE" = inherited ]; then
+        RES_ERROR="account '$RES_NAME' $(res_source_text plain) does not exist"
+      else
+        RES_ERROR="account '$RES_NAME' from $(res_source_text plain) does not exist"
+      fi
       ;;
   esac
   return 0
 }
 
+# inherited_choice: sets INHERITED to the account chosen by name in a parent
+# claude-pm, or empty (rules 39 to 43). Active only when CLAUDE_PM_CHOSEN is a
+# valid name equal to CLAUDE_PM_ACCOUNT (both trimmed); anything else is ignored
+# silently. Prints nothing and always returns 0.
+inherited_choice() {
+  local chosen
+  INHERITED=
+  trim "${CLAUDE_PM_CHOSEN:-}"
+  chosen=$TRIMMED
+  [ -n "$chosen" ] || return 0
+  trim "${CLAUDE_PM_ACCOUNT:-}"
+  [ "$chosen" = "$TRIMMED" ] || return 0
+  ! is_valid_name "$chosen" || INHERITED=$chosen
+  return 0
+}
+
 # resolve_account: the account without an explicit name. Sets RES_NAME,
-# RES_SOURCE (pin|env|config|fallback), RES_ORIGIN and RES_ERROR.
+# RES_SOURCE (inherited|pin|env|config|fallback), RES_ORIGIN and RES_ERROR.
 resolve_account() {
   RES_NAME=
   RES_SOURCE=
   RES_ORIGIN=
   RES_ERROR=
+  inherited_choice
+  if [ -n "$INHERITED" ]; then
+    RES_NAME=$INHERITED
+    RES_SOURCE=inherited
+    RES_ORIGIN=CLAUDE_PM_CHOSEN
+    res_check
+    return 0
+  fi
   find_pin "$PWD"
   if [ -n "$PIN_FILE" ]; then
     if [ "$PIN_VALID" = 1 ]; then
@@ -588,10 +617,11 @@ warn_env() {
   warn_credentials "$1"
 }
 
-# prepare_launch <account>: warnings and the environment of the account
-# (rules 26, 27 and 49). A broken adopted account exits 1.
+# prepare_launch <account> <source>: warnings and the environment of the account
+# (rules 26, 27, 41 and 49). <source> is the RES_SOURCE of the resolution that
+# just ran. A broken adopted account exits 1.
 prepare_launch() {
-  local n=$1 dir target
+  local n=$1 src=${2:-} dir target
   if [ "$n" != main ] && [ "$(account_kind "$n")" = broken ]; then
     target=$(readlink "$ACCOUNTS_DIR/$n" 2>/dev/null) || target=
     die 1 "adopted directory for '$n' is missing: $target"
@@ -599,6 +629,10 @@ prepare_launch() {
   warn_env "$n"
   LAUNCH_ACCOUNT=$n
   export CLAUDE_PM_ACCOUNT=$n
+  case $src in
+    argument | inherited) export CLAUDE_PM_CHOSEN=$n ;;
+    *) unset CLAUDE_PM_CHOSEN ;;
+  esac
   if [ "$n" = main ]; then
     unset CLAUDE_CONFIG_DIR
   else
@@ -607,27 +641,81 @@ prepare_launch() {
   fi
 }
 
+# launch_exec <path> <args...>: the banner (only on a terminal, rule 28) and
+# the exec that replaces the process.
+launch_exec() {
+  local bin=$1
+  shift
+  if [ -t 2 ]; then
+    printf '%s\n' "[claude-pm] account: $LAUNCH_ACCOUNT" >&2
+  fi
+  exec "$bin" "$@"
+}
+
 # launch_claude <args...>: replaces the process by the claude found in PATH
 # (type -P ignores functions and aliases, also an exported one).
 launch_claude() {
   local claude
   claude=$(type -P claude 2>/dev/null) || claude=
   [ -n "$claude" ] || die 1 "claude not found in PATH"
-  if [ -t 2 ]; then
-    printf '%s\n' "[claude-pm] account: $LAUNCH_ACCOUNT" >&2
-  fi
-  exec "$claude" "$@"
+  launch_exec "$claude" "$@"
 }
 
-# resolve_for_launch <name>: the explicit name, or the resolved account (rule 25
-# makes a missing one exit 1).
+# missing_hint <cli|wrapper>: how to fix a missing account, from RES_NAME,
+# RES_SOURCE and RES_ORIGIN (rules 50 and 51). A reserved name cannot be
+# created with 'add', so only the other alternative is offered.
+missing_hint() {
+  local n=$RES_NAME add='' alt dir
+  if ! is_reserved "$n"; then
+    add="create it with 'claude-pm add $n' or "
+  fi
+  case $RES_SOURCE in
+    pin)
+      dir=${RES_ORIGIN%/*}
+      [ -n "$dir" ] || dir=/
+      alt="run 'claude-pm unpin' in ${dir//[[:cntrl:]]/}"
+      ;;
+    env)
+      if [ "$1" = wrapper ]; then
+        alt="remove CLAUDE_PM_ACCOUNT from the environment VS Code was started with"
+      else
+        alt="unset CLAUDE_PM_ACCOUNT"
+      fi
+      ;;
+    inherited)
+      alt="start the program again without that name"
+      ;;
+    config)
+      alt="choose another default with 'claude-pm use <name>'"
+      ;;
+    *)
+      alt="see the accounts with 'claude-pm list'"
+      ;;
+  esac
+  printf '%s' "$add$alt"
+}
+
+# resolve_for_launch <name> <cli|wrapper>: the explicit name, or the resolved
+# account. A missing account exits 1 with a hint (rule 50); an invalid name 2.
 resolve_for_launch() {
-  if [ -n "$1" ]; then
-    resolve_named "$1"
+  local n=$1 ctx=${2:-cli}
+  if [ -n "$n" ]; then
+    if ! is_valid_name "$n"; then
+      die 2 "invalid account name '${n//[[:cntrl:]]/}' (use a-z, 0-9, '_' and '-', up to 40 characters)"
+    fi
+    RES_NAME=$n
+    RES_SOURCE=argument
+    RES_ORIGIN=
+    RES_ERROR=
+    if [ "$n" != main ]; then
+      case $(account_kind "$n") in
+        none | other) die 1 "account '$n' does not exist; $(missing_hint "$ctx")" ;;
+      esac
+    fi
   else
     resolve_account
     if [ -n "$RES_ERROR" ]; then
-      die 1 "$RES_ERROR"
+      die 1 "$RES_ERROR; $(missing_hint "$ctx")"
     fi
   fi
 }
@@ -656,7 +744,10 @@ Running claude:
   login [name] [--] [args...]        claude auth login
   logout [name] [--] [args...]       claude auth logout
   status [name] [--] [args...]       claude auth status --text
-  exec <name> [--] <cmd> [args...]   run any command with the account's environment
+  exec [name] -- <cmd> [args...]     run any command with an account's environment
+                                     (without a name: the account resolved here; '--' is required)
+  /path/to/claude [args...]          VS Code wrapper mode: run that binary with the account resolved here
+                                     (for claudeCode.claudeProcessWrapper; see: claude-pm init vscode)
 
 Choosing the account:
   use <name>                         set the default account
@@ -668,20 +759,24 @@ Choosing the account:
   share <name>                       link settings from ~/.claude into the account
 
 Setup and maintenance:
-  init <bash|zsh|fish> [--wrapper]   print shell completion (and a claude function)
+  init <bash|zsh|fish|vscode> [--wrapper]
+                                     print shell integration, or the VS Code setting
+                                     (--wrapper: shells only; also defines a claude function)
   doctor                             check the installation
   update [--version X]               update claude-pm
   uninstall [--purge] [-y|--yes]     remove claude-pm
   help                               show this help
 
 Without an explicit name, the account is the first that matches:
-  1. a .claude-account file in this directory or any parent directory
-  2. the CLAUDE_PM_ACCOUNT environment variable
-  3. the default account set with 'claude-pm use'
-  4. main
+  1. an account chosen by name in a parent claude-pm (claude-pm <name>, run <name>, exec <name> ...)
+  2. a .claude-account file in this directory or any parent directory
+  3. the CLAUDE_PM_ACCOUNT environment variable
+  4. the default account set with 'claude-pm use'
+  5. main
 
 An account that does not exist is an error; it never falls through to the next
 rule. Any other first argument starting with '-' is passed to claude.
+'claude-pm env <name>' and 'claude-pm env --reset' drop the account chosen in a parent claude-pm.
 
 Examples:
   claude-pm add work --share         create the account 'work'
@@ -691,6 +786,7 @@ Examples:
   claude-pm use work                 make 'work' the default
   claude-pm pin work                 use 'work' in this directory tree
   claude-pm --continue               claude --continue with the resolved account
+  claude-pm exec -- nvim             open nvim with the account resolved here
 
 Exit codes: 0 ok, 1 runtime error, 2 usage error.
 HELP
@@ -698,9 +794,23 @@ HELP
 
 cmd_run() {
   parse_account_args "$@"
-  resolve_for_launch "$ARG_NAME"
-  prepare_launch "$RES_NAME"
+  resolve_for_launch "$ARG_NAME" cli
+  prepare_launch "$RES_NAME" "$RES_SOURCE"
   launch_claude ${PASS[@]+"${PASS[@]}"}
+}
+
+# cmd_wrapper <bin> [args...]: wrapper mode (rules 8 to 17), for an editor that
+# starts '<claude-pm> <claude binary> <args>'. Nothing goes to stdout: it is the
+# stdout of the program being wrapped.
+cmd_wrapper() {
+  local bin=$1
+  shift
+  if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+    die 1 "not an executable: ${bin//[[:cntrl:]]/}"
+  fi
+  resolve_for_launch "" wrapper
+  prepare_launch "$RES_NAME" "$RES_SOURCE"
+  launch_exec "$bin" "$@"
 }
 
 # auth_cmd <login|logout|status> <args...>
@@ -708,8 +818,8 @@ auth_cmd() {
   local sub=$1
   shift
   parse_account_args "$@"
-  resolve_for_launch "$ARG_NAME"
-  prepare_launch "$RES_NAME"
+  resolve_for_launch "$ARG_NAME" cli
+  prepare_launch "$RES_NAME" "$RES_SOURCE"
   if [ "$sub" = status ]; then
     launch_claude auth status --text ${PASS[@]+"${PASS[@]}"}
   fi
@@ -910,6 +1020,13 @@ cmd_use() {
   info "Default account: $n ($(tilde "$CONFIG_FILE"))"
 }
 
+# warn_inherited <text>: pin and unpin (rule 47), after a successful write.
+warn_inherited() {
+  inherited_choice
+  [ -z "$INHERITED" ] || warn "this terminal keeps using account '$INHERITED' (chosen by name in a parent claude-pm); $1"
+  return 0
+}
+
 cmd_pin() {
   [ "$#" -eq 1 ] || die 2 "usage: claude-pm pin <name>"
   local n=$1 f="${PWD%/}/.claude-account" tmp
@@ -923,6 +1040,7 @@ cmd_pin() {
     die 1 "cannot write $f"
   fi
   info "Pinned $n in $f"
+  warn_inherited "the pin applies outside it"
 }
 
 cmd_unpin() {
@@ -931,6 +1049,7 @@ cmd_unpin() {
   if [ -f "$f" ]; then
     rm -f -- "$f" || die 1 "cannot remove $f"
     info "Removed $f"
+    warn_inherited "removing the pin applies outside it"
     return 0
   fi
   err "no .claude-account in $PWD"
@@ -1064,24 +1183,24 @@ cmd_env() {
   [ -n "$shell" ] || shell=$(detect_shell)
   if [ "$shell" = fish ]; then
     if [ "$reset" = 1 ]; then
-      printf '%s\n' "set -e CLAUDE_CONFIG_DIR" "set -e CLAUDE_PM_ACCOUNT"
+      printf '%s\n' "set -e CLAUDE_CONFIG_DIR 2>/dev/null; or true" "set -e CLAUDE_PM_ACCOUNT 2>/dev/null; or true" "set -e CLAUDE_PM_CHOSEN 2>/dev/null; or true"
     else
       if [ "$name" = main ]; then
-        printf '%s\n' "set -e CLAUDE_CONFIG_DIR"
+        printf '%s\n' "set -e CLAUDE_CONFIG_DIR 2>/dev/null; or true"
       else
         printf '%s\n' "set -gx CLAUDE_CONFIG_DIR $(fish_quote "$dir")"
       fi
-      printf '%s\n' "set -gx CLAUDE_PM_ACCOUNT $(fish_quote "$name")"
+      printf '%s\n' "set -gx CLAUDE_PM_ACCOUNT $(fish_quote "$name")" "set -e CLAUDE_PM_CHOSEN 2>/dev/null; or true"
     fi
   elif [ "$reset" = 1 ]; then
-    printf '%s\n' "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT"
+    printf '%s\n' "unset CLAUDE_CONFIG_DIR CLAUDE_PM_ACCOUNT CLAUDE_PM_CHOSEN"
   else
     if [ "$name" = main ]; then
       printf '%s\n' "unset CLAUDE_CONFIG_DIR"
     else
       printf '%s\n' "export CLAUDE_CONFIG_DIR=$(sh_quote "$dir")"
     fi
-    printf '%s\n' "export CLAUDE_PM_ACCOUNT=$(sh_quote "$name")"
+    printf '%s\n' "export CLAUDE_PM_ACCOUNT=$(sh_quote "$name")" "unset CLAUDE_PM_CHOSEN"
   fi
   if [ -t 1 ]; then
     local arg=${name:---reset}
@@ -1093,17 +1212,21 @@ cmd_env() {
   fi
 }
 cmd_exec() {
-  local usage="usage: claude-pm exec <name> [--] <command> [args...]" cmd path
+  local usage="usage: claude-pm exec <name> [--] <command> [args...] | exec -- <command> [args...]" cmd path n=
   case ${1:-} in
-    '' | -*) die 2 "$usage" ;;
+    '') die 2 "$usage" ;;
+    --) shift ;;
+    -*) die 2 "$usage" ;;
+    *)
+      n=$1
+      shift
+      if [ "${1:-}" = -- ]; then
+        shift
+      fi
+      ;;
   esac
-  local n=$1
-  shift
-  if [ "${1:-}" = -- ]; then
-    shift
-  fi
   [ "$#" -gt 0 ] || die 2 "$usage"
-  resolve_named "$n"
+  resolve_for_launch "$n" cli
   cmd=$1
   shift
   case $cmd in
@@ -1113,7 +1236,7 @@ cmd_exec() {
     *) path=$(type -P -- "$cmd" 2>/dev/null) || path= ;;
   esac
   [ -n "$path" ] || die 1 "command not found: ${cmd//[[:cntrl:]]/}"
-  prepare_launch "$RES_NAME"
+  prepare_launch "$RES_NAME" "$RES_SOURCE"
   exec "$path" "$@"
 }
 # logout_account <name>: rule 39 step 2. `claude auth logout` runs as a child
@@ -1128,6 +1251,7 @@ logout_account() {
   fi
   if ! (
     export CLAUDE_CONFIG_DIR=$dir CLAUDE_PM_ACCOUNT=$n
+    unset CLAUDE_PM_CHOSEN
     "$claude" auth logout >/dev/null </dev/null
   ); then
     warn "logout failed for '$n'"
@@ -1182,6 +1306,174 @@ cmd_remove() {
   fi
   return 0
 }
+# --- VS Code ---
+
+# is_wsl: true on WSL (rule 20).
+is_wsl() {
+  [ -n "${WSL_DISTRO_NAME:-}" ] || grep -q icrosoft /proc/version 2>/dev/null
+}
+
+# self_clean: SELF without '.', '..' or '//' segments (rule 18). The folder is
+# resolved with cd -P only when needed; the file itself is never resolved, so a
+# symlink stays the path of the link.
+self_clean() {
+  local dir
+  case $SELF in
+    */./* | */../* | *//* | */. | */..) ;;
+    *)
+      printf '%s' "$SELF"
+      return 0
+      ;;
+  esac
+  if dir=$(CDPATH='' cd -P -- "${SELF%/*}" 2>/dev/null && pwd -P) && [ -n "$dir" ]; then
+    case $dir in
+      /) printf '%s' "/${SELF##*/}" ;;
+      *) printf '%s' "$dir/${SELF##*/}" ;;
+    esac
+  else
+    printf '%s' "$SELF"
+  fi
+}
+
+# json_quote <s>: "<s>" with \ and " escaped. A loop, not ${s//x/y}, whose
+# escaping differs between bash 3.2 and 5.
+json_quote() {
+  local s=$1 out='' c bs=\\ dq='"'
+  while [ -n "$s" ]; do
+    c=${s:0:1}
+    s=${s:1}
+    case $c in
+      "$bs" | "$dq") out=$out$bs$c ;;
+      *) out=$out$c ;;
+    esac
+  done
+  printf '"%s"' "$out"
+}
+
+vscode_steps() {
+  local step1='1. Run "Preferences: Open User Settings (JSON)" from the Command Palette (Ctrl+Shift+P).'
+  if is_wsl; then
+    step1='1. In a VS Code window connected to WSL, run "Preferences: Open Remote Settings (JSON)" from the Command Palette (Ctrl+Shift+P).'
+  fi
+  printf '%s\n' \
+    'To use claude-pm in the Claude Code panel of VS Code:' \
+    "  $step1" \
+    '  2. Paste the "claudeCode.claudeProcessWrapper" line above inside the top-level { } of that file; add a comma after it if another entry follows.' \
+    '  3. Run "Developer: Reload Window".' \
+    "  4. In the workspace folder, run 'claude-pm which' to see the account the panel uses." \
+    '  Known limitation: with the wrapper on, the extension turns off its access to your terminals and tabs, and a conversation may start in another permission mode.' \
+    '  See: https://code.claude.com/docs/en/vs-code-settings#run-your-own-claude-code-binary' >&2
+}
+
+# init_vscode: the settings line on stdout, the steps on stderr (rules 18 to 22).
+# It reads and writes no VS Code file.
+init_vscode() {
+  local p
+  p=$(self_clean)
+  case $p in
+    *[[:cntrl:]]*)
+      die 1 "the path of claude-pm has control characters; VS Code needs a plain absolute path: ${p//[[:cntrl:]]/}"
+      ;;
+  esac
+  printf '%s\n' "\"claudeCode.claudeProcessWrapper\": $(json_quote "$p")"
+  vscode_steps
+}
+
+# vscode_files: the known VS Code user settings files, one per line (rule 26).
+vscode_files() {
+  printf '%s\n' "$(xdg_base XDG_CONFIG_HOME .config)/Code/User/settings.json"
+  printf '%s\n' "$HOME/.vscode-server/data/Machine/settings.json"
+}
+
+# json_unquote <s>: the body of a JSON string with \\ \" and \/ decoded; any
+# other escape stays as written. A loop, for bash 3.2.
+json_unquote() {
+  local s=$1 out='' c bs=\\
+  while [ -n "$s" ]; do
+    c=${s:0:1}
+    s=${s:1}
+    if [ "$c" = "$bs" ] && [ -n "$s" ]; then
+      case ${s:0:1} in
+        "$bs" | '"' | /)
+          c=${s:0:1}
+          s=${s:1}
+          ;;
+      esac
+    fi
+    out=$out$c
+  done
+  printf '%s' "$out"
+}
+
+# vscode_read <file>: sets VSC_STATE and VSC_VALUE (rules 26 to 29); prints
+# nothing. The file is only read, never run.
+vscode_read() {
+  local f=$1 lines line val='' self
+  local key_re='"claudeCode\.claudeProcessWrapper"[[:space:]]*:'
+  local str_re='"claudeCode\.claudeProcessWrapper"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  VSC_STATE=unreadable
+  VSC_VALUE=''
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    return 0
+  fi
+  lines=$(grep -E 'claudeCode\.claudeProcessWrapper' -- "$f" 2>/dev/null || true)
+  while IFS= read -r line; do
+    line=${line#"${line%%[![:space:]]*}"}
+    case $line in
+      //*) continue ;;
+    esac
+    [[ $line =~ $key_re ]] || continue
+    if [[ $line =~ $str_re ]]; then
+      val=$(json_unquote "${BASH_REMATCH[1]}")
+    else
+      val=''
+    fi
+  done <<<"$lines"
+  VSC_VALUE=${val//[[:cntrl:]]/}
+  self=$(self_clean)
+  if [ -z "$VSC_VALUE" ]; then
+    VSC_STATE=off
+  else
+    case $VSC_VALUE in
+      "~"*) VSC_STATE=tilde ;;
+      /*)
+        if [ "$VSC_VALUE" = "$self" ] || [ "$VSC_VALUE" -ef "$SELF" ]; then
+          VSC_STATE=here
+        else
+          VSC_STATE=other
+        fi
+        ;;
+      *) VSC_STATE=relative ;;
+    esac
+  fi
+  return 0
+}
+
+# doc_vscode: the doctor lines for the VS Code settings files (rules 30, 31).
+doc_vscode() {
+  local f t self
+  self=$(self_clean)
+  while IFS= read -r f; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    t=$(tilde "$f")
+    vscode_read "$f"
+    case $VSC_STATE in
+      off) doc_line ok "vscode: wrapper off ($t); to turn it on: claude-pm init vscode" ;;
+      here) doc_line ok "vscode: wrapper on ($t)" ;;
+      tilde) doc_line warn "vscode: wrapper '$VSC_VALUE' in $t starts with '~', which VS Code does not expand; use the absolute path from: claude-pm init vscode" ;;
+      relative) doc_line warn "vscode: wrapper '$VSC_VALUE' in $t is not an absolute path; use the absolute path from: claude-pm init vscode" ;;
+      other)
+        if [ -e "$VSC_VALUE" ]; then
+          doc_line warn "vscode: wrapper in $t points to $VSC_VALUE, not to this claude-pm ($self)"
+        else
+          doc_line warn "vscode: wrapper in $t points to $VSC_VALUE (not found), not to this claude-pm ($self)"
+        fi
+        ;;
+      *) doc_line warn "vscode: cannot read $t" ;;
+    esac
+  done < <(vscode_files)
+}
+
 # --- doctor (rules 50 to 52) ---
 
 # doc_line <ok|warn|FAIL> <text>: one report line; counts the FAILs.
@@ -1292,7 +1584,7 @@ cmd_doctor() {
   DOCTOR_FAILS=0
   local claude ver res_warns used env_warns dk wsl=0
 
-  doc_line ok "claude-pm $VERSION ($SELF)"
+  doc_line ok "claude-pm $VERSION ($(self_clean))"
 
   claude=$(type -P claude 2>/dev/null) || claude=
   if [ -z "$claude" ]; then
@@ -1300,7 +1592,7 @@ cmd_doctor() {
   else
     ver=$(doc_claude_version "$claude")
     doc_line ok "claude: $claude (${ver:-no version output})"
-    if [ -n "${WSL_DISTRO_NAME:-}" ] || grep -q icrosoft /proc/version 2>/dev/null; then
+    if is_wsl; then
       wsl=1
     fi
     case $claude in
@@ -1358,6 +1650,7 @@ cmd_doctor() {
     doc_line ok "$used"
   fi
 
+  doc_vscode
   doc_old_data
   [ "$DOCTOR_FAILS" -eq 0 ] || exit 1
   return 0
@@ -1504,7 +1797,7 @@ uninstall_self() {
 }
 
 cmd_uninstall() {
-  local usage="usage: claude-pm uninstall [--purge] [-y|--yes]" purge=0 yes=0 a dir ans='' n=0 p logical_data word
+  local usage="usage: claude-pm uninstall [--purge] [-y|--yes]" purge=0 yes=0 a dir ans='' n=0 p logical_data word self
   for a in "$@"; do
     case $a in
       --purge) purge=1 ;;
@@ -1517,6 +1810,19 @@ cmd_uninstall() {
   [ -n "$dir" ] || dir=/
   [ -w "$dir" ] || die 1 "cannot write to $dir"
 
+  # Before anything is removed: -ef needs SELF to still exist (rule 32).
+  # A symlinked SELF is only unlinked, so its target does not count as removed.
+  VSC_HERE=
+  self=$(self_clean)
+  while IFS= read -r p; do
+    vscode_read "$p"
+    [ "$VSC_STATE" = here ] || continue
+    if [ -L "$SELF" ] && [ "$VSC_VALUE" != "$SELF" ] && [ "$VSC_VALUE" != "$self" ]; then
+      continue
+    fi
+    VSC_HERE="$VSC_HERE$p"$'\n'
+  done < <(vscode_files)
+
   if [ "$purge" = 0 ]; then
     uninstall_self
     for p in "$CONFIG_DIR" "$DATA_DIR"; do
@@ -1525,6 +1831,7 @@ cmd_uninstall() {
       fi
     done
     info "Remove the 'claude-pm init' line and the PATH line from your shell startup file."
+    uninstall_vscode_warn
     return 0
   fi
 
@@ -1552,11 +1859,29 @@ cmd_uninstall() {
   purge_path "$CONFIG_DIR"
   uninstall_self
   info "Remove the 'claude-pm init' line and the PATH line from your shell startup file."
+  uninstall_vscode_warn
+}
+
+# uninstall_vscode_warn: one warning per settings file that pointed here (rules 32 to 34).
+uninstall_vscode_warn() {
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    warn "the Claude Code panel in VS Code will not open until you remove \"claudeCode.claudeProcessWrapper\" from $(tilde "$f")"
+  done <<<"${VSC_HERE:-}"
+  return 0
 }
 
 cmd_init() {
-  local usage="usage: claude-pm init <bash|zsh|fish> [--wrapper]"
+  local usage="usage: claude-pm init <bash|zsh|fish> [--wrapper] | init vscode"
   local shell='' wrapper=0 a
+  for a in "$@"; do
+    if [ "$a" = vscode ]; then
+      [ "$#" -eq 1 ] || die 2 "$usage"
+      init_vscode
+      return 0
+    fi
+  done
   while [ "$#" -gt 0 ]; do
     a=$1
     shift
@@ -1618,7 +1943,7 @@ _claude_pm() {
       ;;
     init)
       if [ "$COMP_CWORD" -eq 2 ]; then
-        COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur"))
+        COMPREPLY=($(compgen -W "bash zsh fish vscode" -- "$cur"))
       fi
       ;;
   esac
@@ -1687,7 +2012,7 @@ _claude-pm() {
       ;;
     init)
       if (( CURRENT == 3 )); then
-        shells=(bash zsh fish)
+        shells=(bash zsh fish vscode)
         _describe -t shells 'shell' shells
       fi
       ;;
@@ -1722,7 +2047,7 @@ complete -c claude-pm -n __fish_use_subcommand -a 'run add adopt login logout st
 complete -c claude-pm -n __fish_use_subcommand -a '(command claude-pm __accounts 2>/dev/null)'
 complete -c claude-pm -n '__claude_pm_at 2 run login logout status use pin which current env exec share remove rm' -a '(command claude-pm __accounts 2>/dev/null)'
 complete -c claude-pm -n '__claude_pm_at 3 adopt' -a '(__fish_complete_directories (commandline -ct))'
-complete -c claude-pm -n '__claude_pm_at 2 init' -a 'bash zsh fish'
+complete -c claude-pm -n '__claude_pm_at 2 init' -a 'bash zsh fish vscode'
 complete -c claude-pm -n __claude_pm_after_shell -a 'sh fish'
 EOF
   if [ "$1" = 1 ]; then
@@ -1773,6 +2098,7 @@ main() {
     update) cmd_update "$@" ;;
     uninstall) cmd_uninstall "$@" ;;
     __accounts) cmd_accounts "$@" ;;
+    /*) cmd_wrapper "$first" "$@" ;;
     -*) cmd_run "$first" "$@" ;;
     main) cmd_run "$first" "$@" ;;
     *)

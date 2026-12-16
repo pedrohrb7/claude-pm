@@ -27,10 +27,12 @@ test_doctor_shows_version_and_path() {
 
 test_doctor_line_order() {
   cli add work
+  mkdir -p -- "$HOME/.config/Code/User"
+  printf '{}\n' >"$HOME/.config/Code/User/settings.json"
   cli doctor
   local want pos last=-1 rest
   for want in "claude-pm $(repo_version)" "claude: " "config: " "default account: " "data: " \
-    "environment: " "account main" "account work" "account used here"; do
+    "environment: " "account main" "account work" "account used here" "vscode: "; do
     rest=${OUT%%"$want"*}
     [ "$rest" != "$OUT" ] || fail "missing [$want]
 $(_show)"
@@ -39,6 +41,16 @@ $(_show)"
 $(_show)"
     last=$pos
   done
+}
+
+test_doctor_first_line_uses_the_clean_path() {
+  local dir=$TEST_ROOT/dr\ $TEST_N phys
+  mkdir -p -- "$dir/sub" "$dir/other"
+  cat <"$REPO/bin/claude-pm" >"$dir/sub/claude-pm"
+  chmod 755 "$dir/sub/claude-pm"
+  phys=$(cd -P -- "$dir" && pwd -P)
+  _run /dev/null "$dir/other/../sub/claude-pm" doctor
+  assert_out_has "claude-pm $(repo_version) ($phys/sub/claude-pm)"
 }
 
 test_doctor_claude_missing_is_fail_and_1() {

@@ -131,6 +131,16 @@ show_init_hint() {
   info "Add --wrapper to also define a claude function that runs claude-pm."
 }
 
+# show_vscode_hint <claude-pm>: the VS Code setting and its steps, as printed by
+# the installed executable itself. A release without `init vscode` (or any
+# failure) shows nothing and does not change the exit code of the installer.
+show_vscode_hint() {
+  local out
+  out=$("$1" init vscode </dev/null 2>&1) || return 0
+  info ""
+  info "$out"
+}
+
 # --- main -------------------------------------------------------------------
 
 main() {
@@ -230,6 +240,7 @@ main() {
     *) show_path_hint "$dir" ;;
   esac
   show_init_hint
+  show_vscode_hint "$dest"
   return 0
 }
 

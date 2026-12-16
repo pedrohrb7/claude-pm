@@ -5,6 +5,7 @@
 - **Spec:** [spec.md](spec.md)
 - **Revisão:** 2026-12-15 - o macOS saiu da v1 e fica para uma versão futura (ver Context e Scope). O plano estava `Approved` e voltou para `Draft` porque o escopo mudou. Regras alteradas: 42, 64, 65 e 66. Regra nova: 68, que aceita só `Linux` e recusa o macOS e qualquer outro sistema.
 - **Fechamento:** 2026-12-16 - correção factual, sem mudar escopo nem regras: o Context, o Scope e a regra 67 passam a registrar que o `SPEC.md` da raiz foi removido em 2026-12-15.
+- **Nota 2026-12-16:** a feature [editor-integration](../editor-integration/plan.md) altera as regras 21, 22, 25, 32, 34, 35, 36, 37, 41, 43, 44, 45, 47, 50, 55, 61 e 62 deste plano; vale o que está lá.
 
 ## Goal
 

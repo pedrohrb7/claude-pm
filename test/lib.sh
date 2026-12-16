@@ -83,7 +83,7 @@ find_tool() {
 SANDBOX_TOOLS="cat chmod grep ln mkdir mktemp mv ps readlink rm sed sha256sum tr uname"
 
 # Tools of the harness itself, called by absolute path, never in the sandbox PATH.
-for _t in find head ls id sha256sum sort script; do
+for _t in find head ls id sha256sum sort script python3; do
   find_tool "$_t"
   case $_t in
     find) T_FIND=$FOUND_TOOL ;;
@@ -93,11 +93,14 @@ for _t in find head ls id sha256sum sort script; do
     sha256sum) T_SHA256SUM=$FOUND_TOOL ;;
     sort) T_SORT=$FOUND_TOOL ;;
     script) T_SCRIPT=$FOUND_TOOL ;; # optional: empty when absent
+    python3) T_PYTHON3=$FOUND_TOOL ;; # optional: empty when absent
   esac
-  if [ "$_t" != script ] && [ -z "$FOUND_TOOL" ]; then
+  if [ "$_t" != script ] && [ "$_t" != python3 ] && [ -z "$FOUND_TOOL" ]; then
     lib_abort "required tool not found: $_t"
   fi
 done
+# shellcheck disable=SC2034 # T_PYTHON3 is used by test/cases/vscode.sh
+: "${T_PYTHON3-}"
 unset _t
 
 # build_sandbox <dir> [tool...]: links the allowed tools, minus the listed ones.
@@ -134,6 +137,7 @@ for a in "$@"; do
   args="$args[$a]"
 done
 printf '%s\n' "CONFIG=${CLAUDE_CONFIG_DIR-<unset>} ACCOUNT=${CLAUDE_PM_ACCOUNT-} ARGS=$args" >>"${MOCK_LOG:-/dev/null}"
+printf '%s\n' "CHOSEN=${CLAUDE_PM_CHOSEN-<unset>}" >>"${MOCK_CHOSEN_LOG:-/dev/null}"
 if [ "${1:-}" = "--version" ]; then
   printf '%s\n' "9.9.9 (Claude Code)"
 else
@@ -193,6 +197,72 @@ for _d in /usr/bin /bin; do
 done
 unset _d
 
+# make_ext_bin: a fake editor-extension binary at an absolute path with a space.
+# Sets EXT_BIN and EXT_LOG. Each call logs CWD, CONFIG, ACCOUNT, CHOSEN and the
+# args, prints EXT-OUT and the args, copies stdin with FAKE_EXT_STDIN=1 and
+# exits with FAKE_EXT_EXIT.
+make_ext_bin() {
+  local dir=$TEST_ROOT/ext\ $TEST_N/resources/native-binary
+  mkdir -p -- "$dir"
+  EXT_BIN=$dir/claude
+  EXT_LOG=$TEST_ROOT/ext\ $TEST_N.log
+  : >"$EXT_LOG"
+  cat >"$EXT_BIN" <<'EOF2'
+#!/bin/sh
+args=
+for a in "$@"; do
+  args="$args[$a]"
+done
+printf '%s\n' "CWD=$(pwd) CONFIG=${CLAUDE_CONFIG_DIR-<unset>} ACCOUNT=${CLAUDE_PM_ACCOUNT-<unset>} CHOSEN=${CLAUDE_PM_CHOSEN-<unset>} ARGS=$args" >>"${EXT_LOG:-/dev/null}"
+printf '%s\n' "EXT-OUT ARGS=$args"
+if [ "${FAKE_EXT_STDIN:-}" = 1 ]; then
+  cat
+fi
+exit "${FAKE_EXT_EXIT:-0}"
+EOF2
+  chmod 755 "$EXT_BIN"
+  export EXT_BIN EXT_LOG
+}
+
+_ext_last() {
+  local l last=
+  [ -s "$EXT_LOG" ] || fail "the extension binary was not called"
+  while IFS= read -r l; do last=$l; done <"$EXT_LOG"
+  EXT_LAST=$last
+}
+
+# assert_ext_called_with a1 a2...: the last call had exactly these args.
+assert_ext_called_with() {
+  local want='' a
+  for a in "$@"; do
+    want="${want}[$a]"
+  done
+  _ext_last
+  case $EXT_LAST in
+    *" ARGS=$want") ;;
+    *) fail "extension binary args differ: expected ARGS=$want, got: $EXT_LAST" ;;
+  esac
+}
+
+assert_ext_not_called() {
+  [ ! -s "$EXT_LOG" ] || fail "the extension binary should not have been called: $(<"$EXT_LOG")"
+}
+
+# assert_ext_field <CWD|CONFIG|ACCOUNT|CHOSEN> <value>: field of the last call.
+assert_ext_field() {
+  local f=$1 v=$2 rest
+  _ext_last
+  case $f in
+    CWD) rest=${EXT_LAST#CWD=}; rest=${rest%% CONFIG=*} ;;
+    CONFIG) rest=${EXT_LAST#* CONFIG=}; rest=${rest%% ACCOUNT=*} ;;
+    ACCOUNT) rest=${EXT_LAST#* ACCOUNT=}; rest=${rest%% CHOSEN=*} ;;
+    CHOSEN) rest=${EXT_LAST#* CHOSEN=}; rest=${rest%% ARGS=*} ;;
+    *) fail "unknown field $f" ;;
+  esac
+  [ "$rest" = "$v" ] || fail "extension $f is [$rest], expected [$v]: $EXT_LAST"
+}
+
+
 # --- per-test state ---------------------------------------------------------
 
 # reset_env: fresh HOME and a clean environment. Call in the test subshell.
@@ -217,15 +287,17 @@ reset_env() {
   PATH="$MOCK_BIN:$SANDBOX_BIN"
   SHELL=/bin/sh
   MOCK_LOG=$TEST_ROOT/mock\ $TEST_N.log
+  MOCK_CHOSEN_LOG=$TEST_ROOT/mock-chosen\ $TEST_N.log
   NET_LOG=$TEST_ROOT/net\ $TEST_N.log
   UNAME_LOG=$TEST_ROOT/uname\ $TEST_N.log
   FIXTURES=$TEST_ROOT/fixtures\ $TEST_N
   : >"$MOCK_LOG"
+  : >"$MOCK_CHOSEN_LOG"
   : >"$NET_LOG"
   : >"$UNAME_LOG"
   COPY_BIN=$HOME/.local/bin/claude-pm
   SUB_N=0
-  export HOME NO_COLOR TERM PATH SHELL MOCK_LOG NET_LOG UNAME_LOG FIXTURES
+  export HOME NO_COLOR TERM PATH SHELL MOCK_LOG MOCK_CHOSEN_LOG NET_LOG UNAME_LOG FIXTURES
 }
 
 # fail <message>: marks the current test as failed.
@@ -439,6 +511,14 @@ assert_claude_args() {
     *" ARGS=$want") ;;
     *) fail "claude args differ: expected ARGS=$want, got: $last" ;;
   esac
+}
+
+# assert_claude_chosen <value|<unset>>: CLAUDE_PM_CHOSEN seen by the last claude call.
+assert_claude_chosen() {
+  local l last=
+  [ -s "$MOCK_CHOSEN_LOG" ] || fail "claude was not called"
+  while IFS= read -r l; do last=$l; done <"$MOCK_CHOSEN_LOG"
+  [ "$last" = "CHOSEN=$1" ] || fail "claude saw $last, expected CHOSEN=$1"
 }
 
 assert_no_net() {

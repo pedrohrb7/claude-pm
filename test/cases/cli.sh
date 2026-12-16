@@ -25,8 +25,15 @@ test_cli_help_content() {
   assert_out_has ".claude-account"
   assert_out_has "CLAUDE_PM_ACCOUNT"
   assert_out_has "claude-pm use"
-  assert_out_has "4. main"
+  assert_out_has "5. main"
   assert_out_has "claude-pm work -- -p"
+  assert_out_has "exec [name] -- <cmd> [args...]"
+  assert_out_has "/path/to/claude [args...]"
+  assert_out_has "claude-pm init vscode"
+  assert_out_has "init <bash|zsh|fish|vscode> [--wrapper]"
+  assert_out_has "1. an account chosen by name in a parent claude-pm"
+  assert_out_has "drop the account chosen in a parent claude-pm"
+  assert_out_has "claude-pm exec -- nvim"
   local c
   for c in run add adopt login logout status list use pin unpin which env exec share remove doctor init update uninstall; do
     assert_out_has "  $c"

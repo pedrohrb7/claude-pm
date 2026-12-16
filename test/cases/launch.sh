@@ -68,7 +68,7 @@ test_launch_run_unknown_account_is_1_without_claude() {
   cli run wrok
   assert_code 1
   assert_out_empty
-  assert_err_eq "claude-pm: error: account 'wrok' does not exist (see: claude-pm list)"
+  assert_err_eq "claude-pm: error: account 'wrok' does not exist; create it with 'claude-pm add wrok' or see the accounts with 'claude-pm list'"
   assert_claude_not_called
 }
 
@@ -180,10 +180,52 @@ test_launch_exec_usage_errors_are_2() {
   assert_code 2
   cli exec work --
   assert_code 2
-  cli exec -- sh
+  cli exec --
   assert_code 2
+  cli exec -x
+  assert_code 2
+  assert_err_has "usage: claude-pm exec <name> [--] <command> [args...] | exec -- <command> [args...]"
   cli exec Bad -- sh
   assert_code 2
+}
+
+test_launch_exec_without_name_uses_pin() {
+  cli add work
+  mkdir -p -- "$HOME/p/sub"
+  printf '%s\n' work >"$HOME/p/.claude-account"
+  cd "$HOME/p/sub" || fail "cd"
+  # shellcheck disable=SC2016 # the inner sh expands it
+  cli exec -- sh -c 'printf "%s|%s" "$CLAUDE_PM_ACCOUNT" "${CLAUDE_PM_CHOSEN-<unset>}"'
+  assert_code 0
+  assert_out_eq "work|<unset>"
+}
+
+test_launch_exec_without_name_uses_main_and_creates_nothing() {
+  snapshot_tree "$HOME"
+  # shellcheck disable=SC2016 # the inner sh expands it
+  cli exec -- sh -c 'printf "%s|%s" "$CLAUDE_PM_ACCOUNT" "${CLAUDE_CONFIG_DIR-unset}"'
+  assert_code 0
+  assert_out_eq "main|unset"
+  assert_tree_unchanged "$HOME"
+}
+
+test_launch_exec_name_beats_pin() {
+  cli add work
+  cli add other
+  mkdir -p -- "$HOME/p"
+  printf '%s\n' other >"$HOME/p/.claude-account"
+  cd "$HOME/p" || fail "cd"
+  # shellcheck disable=SC2016 # the inner sh expands it
+  cli exec work -- sh -c 'printf "%s" "$CLAUDE_PM_ACCOUNT"'
+  assert_out_eq "work"
+}
+
+test_launch_exec_without_name_unknown_command_is_1() {
+  cli exec -- no-such-command-xyz
+  assert_code 1
+  assert_err_has "command not found: no-such-command-xyz"
+  cli exec -- ./nothing
+  assert_code 1
 }
 
 test_launch_exec_unknown_account_or_command_is_1() {

@@ -431,3 +431,114 @@ test_install_platform_linux_continues() {
   assert_code 0
   assert_uname_called
 }
+
+# --- VS Code steps (rules 23 to 25) ---
+
+# inst_fake_old <version>: a fake release without `init vscode` (exits 2).
+inst_fake_old() {
+  local dir=$FIXTURES/releases/latest/download
+  mkdir -p -- "$dir"
+  printf '#!/bin/sh\nreadonly VERSION="%s"\nprintf "usage: nope\\n" >&2\nexit 2\n' "$1" >"$dir/claude-pm"
+  chmod 755 "$dir/claude-pm"
+  (cd -- "$dir" && "$T_SHA256SUM" claude-pm >claude-pm.sha256)
+}
+
+test_install_vscode_steps_after_init_hint() {
+  inst_setup
+  make_latest 1.1.0
+  installer
+  assert_code 0
+  assert_no_err
+  assert_out_has "\"claudeCode.claudeProcessWrapper\": \"$INST_DIR/claude-pm\""
+  assert_out_has "Developer: Reload Window"
+  case $OUT in
+    *"Add --wrapper to also define"*"claudeCode.claudeProcessWrapper"*) ;;
+    *) fail "VS Code lines not after the init hint
+$(_show)" ;;
+  esac
+}
+
+test_install_vscode_steps_on_update() {
+  inst_setup
+  make_latest 1.1.0
+  mkdir -p -- "$INST_DIR"
+  sed 's/^readonly VERSION="[0-9.]*"$/readonly VERSION="0.5.0"/' "$REPO/bin/claude-pm" >"$INST_DIR/claude-pm"
+  chmod 755 "$INST_DIR/claude-pm"
+  installer
+  assert_code 0
+  assert_out_has "Updated claude-pm 0.5.0 -> 1.1.0"
+  assert_out_has "\"claudeCode.claudeProcessWrapper\": \"$INST_DIR/claude-pm\""
+}
+
+test_install_vscode_path_is_clean_with_dotdot() {
+  make_latest 1.1.0
+  mkdir -p -- "$HOME/a/b"
+  CLAUDE_PM_BIN_DIR=$HOME/a/b/../b/bin installer
+  assert_code 0
+  assert_out_has "\"claudeCode.claudeProcessWrapper\": \"$HOME/a/b/bin/claude-pm\""
+  local l
+  while IFS= read -r l; do
+    case $l in
+      '"claudeCode.'*) case $l in *'/../'*) fail "unclean path in the VS Code line: $l" ;; esac ;;
+    esac
+  done <<<"$OUT"
+}
+
+test_install_vscode_wsl_step() {
+  inst_setup
+  make_latest 1.1.0
+  WSL_DISTRO_NAME=Ubuntu installer
+  assert_code 0
+  assert_out_has "Remote Settings"
+}
+
+test_install_same_version_has_no_vscode_steps() {
+  inst_setup
+  make_latest 1.1.0
+  installer
+  assert_code 0
+  installer
+  assert_code 0
+  assert_out_has "is already installed at"
+  case $OUT in
+    *claudeProcessWrapper*) fail "VS Code steps shown on same version" ;;
+    *"claude-pm init"*) fail "init hint shown on same version" ;;
+  esac
+}
+
+test_install_old_release_without_init_vscode() {
+  inst_setup
+  inst_fake_old 1.0.0
+  installer
+  assert_code 0
+  assert_out_has "Installed claude-pm 1.0.0 to"
+  assert_no_err
+  case $OUT in
+    *claudeProcessWrapper*|*usage*) fail "VS Code text shown for an old release
+$(_show)" ;;
+  esac
+}
+
+test_install_empty_home_has_no_vscode_steps() {
+  make_latest 1.1.0
+  local d=$TEST_ROOT/emptyhome\ bin
+  HOME='' CLAUDE_PM_BIN_DIR=$d installer
+  assert_code 0
+  assert_out_has "Installed claude-pm 1.1.0 to $d/claude-pm"
+  assert_no_err
+  case $OUT in *claudeProcessWrapper*) fail "VS Code steps shown with empty HOME" ;; esac
+}
+
+test_install_leaves_vscode_files_alone() {
+  inst_setup
+  make_latest 1.1.0
+  mkdir -p -- "$HOME/.config/Code/User" "$HOME/.vscode-server/data/Machine"
+  printf '{ "a": 1 }\n' >"$HOME/.config/Code/User/settings.json"
+  printf '{ "b": 2 }\n' >"$HOME/.vscode-server/data/Machine/settings.json"
+  snapshot_tree "$HOME/.config/Code"
+  snapshot_tree "$HOME/.vscode-server"
+  installer
+  assert_code 0
+  assert_tree_unchanged "$HOME/.config/Code"
+  assert_tree_unchanged "$HOME/.vscode-server"
+}

@@ -28,10 +28,14 @@ unpin
 which
 env work
 exec work -- env
+exec -- env
+exec -- sh
+@WRAPPER@ -p
 share
 remove work -y
 doctor
 init bash
+init vscode
 update
 uninstall
 uninstall --purge -y
@@ -59,6 +63,10 @@ platform_refuses() {
     # shellcheck disable=SC2086
     set -- $line
     set +f
+    if [ "${1-}" = @WRAPPER@ ]; then
+      shift
+      set -- "$SANDBOX_BIN/sh" ${1+"$@"}
+    fi
     cli_copy ${1+"$@"}
     [ "$CODE" = 1 ] || fail "[$line] expected exit 1, got $CODE
 $(_show)"

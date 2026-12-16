@@ -21,12 +21,12 @@ release_version_of() {
 
 test_update_to_latest() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   cli_copy update
   assert_code 0
-  assert_out_eq "claude-pm updated: $(repo_version) -> 1.1.0"
+  assert_out_eq "claude-pm updated: $(repo_version) -> 9.1.0"
   assert_no_err
-  [ "$(release_version_of "$COPY_BIN")" = 1.1.0 ] || fail "executable was not replaced"
+  [ "$(release_version_of "$COPY_BIN")" = 9.1.0 ] || fail "executable was not replaced"
   [ -x "$COPY_BIN" ] || fail "executable lost its mode"
   upd_leftovers
   case $(<"$NET_LOG") in
@@ -34,13 +34,13 @@ test_update_to_latest() {
     *) fail "unexpected URLs: $(<"$NET_LOG")" ;;
   esac
   cli_copy --version
-  assert_out_eq "claude-pm 1.1.0"
+  assert_out_eq "claude-pm 9.1.0"
 }
 
 test_update_mode_is_755() {
   copy_cli
   chmod 700 "$COPY_BIN"
-  make_latest 1.1.0
+  make_latest 9.1.0
   cli_copy update
   assert_code 0
   [ "$("$T_LS" -l "$COPY_BIN" | { read -r m _; printf '%s' "$m"; })" = "-rwxr-xr-x" ] || fail "mode is not 755"
@@ -61,7 +61,7 @@ test_update_specific_version_with_and_without_v() {
   make_release 0.9.0
   cli_copy update --version 0.9.0
   assert_code 0
-  assert_out_eq "claude-pm updated: 1.0.0 -> 0.9.0"
+  assert_out_eq "claude-pm updated: $(repo_version) -> 0.9.0"
   case $(<"$NET_LOG") in
     *"/releases/download/v0.9.0/claude-pm.sha256"*"/releases/download/v0.9.0/claude-pm"*) ;;
     *) fail "unexpected URLs: $(<"$NET_LOG")" ;;
@@ -70,12 +70,12 @@ test_update_specific_version_with_and_without_v() {
   copy_cli
   cli_copy update --version v0.9.0
   assert_code 0
-  assert_out_eq "claude-pm updated: 1.0.0 -> 0.9.0"
+  assert_out_eq "claude-pm updated: $(repo_version) -> 0.9.0"
   rm -rf -- "$HOME/.local"
   copy_cli
   cli_copy update --version=v0.9.0
   assert_code 0
-  assert_out_eq "claude-pm updated: 1.0.0 -> 0.9.0"
+  assert_out_eq "claude-pm updated: $(repo_version) -> 0.9.0"
 }
 
 test_update_missing_version_is_1() {
@@ -107,7 +107,7 @@ test_update_malformed_version_is_2() {
 
 test_update_checksum_mismatch_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   printf '%s  claude-pm\n' "$(printf '%064d' 0)" >"$FIXTURES/releases/latest/download/claude-pm.sha256"
   snapshot_tree "${COPY_BIN%/*}"
   cli_copy update
@@ -118,7 +118,7 @@ test_update_checksum_mismatch_is_1() {
 
 test_update_malformed_checksum_file_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   printf 'not a checksum\n' >"$FIXTURES/releases/latest/download/claude-pm.sha256"
   snapshot_tree "${COPY_BIN%/*}"
   cli_copy update
@@ -129,7 +129,7 @@ test_update_malformed_checksum_file_is_1() {
 
 test_update_not_a_release_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   printf '#!/bin/sh\necho hi\n' >"$FIXTURES/releases/latest/download/claude-pm"
   (cd "$FIXTURES/releases/latest/download" && "$T_SHA256SUM" claude-pm >claude-pm.sha256)
   snapshot_tree "${COPY_BIN%/*}"
@@ -141,7 +141,7 @@ test_update_not_a_release_is_1() {
 
 test_update_network_down_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   export FAKE_NET=fail
   cli_copy update
   assert_code 1
@@ -151,7 +151,7 @@ test_update_network_down_is_1() {
 
 test_update_partial_download_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   export FAKE_NET=partial
   cli_copy update
   assert_code 1
@@ -162,14 +162,14 @@ test_update_partial_download_is_1() {
 test_update_only_wget() {
   local d
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   d=$TEST_ROOT/wgetonly\ $TEST_N
   mkdir -p -- "$d"
   ln -s -- "$MOCK_BIN/wget" "$d/wget"
   PATH="$d:$SANDBOX_BIN"
   cli_copy update
   assert_code 0
-  assert_out_eq "claude-pm updated: $(repo_version) -> 1.1.0"
+  assert_out_eq "claude-pm updated: $(repo_version) -> 9.1.0"
   [ -s "$NET_LOG" ] || fail "wget was not used"
 }
 
@@ -187,7 +187,7 @@ test_update_wget_not_found_with_version() {
 
 test_update_without_curl_and_wget_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   PATH=$SANDBOX_BIN
   snapshot_tree "${COPY_BIN%/*}"
   cli_copy update
@@ -199,7 +199,7 @@ test_update_without_curl_and_wget_is_1() {
 
 test_update_without_sha256sum_is_1() {
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   sandbox_without sha256sum
   snapshot_tree "${COPY_BIN%/*}"
   cli_copy update
@@ -212,7 +212,7 @@ test_update_without_sha256sum_is_1() {
 test_update_dir_not_writable_is_1() {
   need_non_root
   copy_cli
-  make_latest 1.1.0
+  make_latest 9.1.0
   chmod 555 "${COPY_BIN%/*}"
   # shellcheck disable=SC2064
   trap "chmod 755 '${COPY_BIN%/*}'" EXIT
@@ -228,7 +228,7 @@ test_update_symlink_is_1_without_network() {
   cat <"$REPO/bin/claude-pm" >"$real"
   chmod 755 "$real"
   ln -s -- "$real" "$link"
-  make_latest 1.1.0
+  make_latest 9.1.0
   _run /dev/null "$link" update
   assert_code 1
   assert_err_eq "claude-pm: error: this claude-pm is a symlink to $real; it was not installed by install.sh. Update it from its source."

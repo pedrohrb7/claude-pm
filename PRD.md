@@ -19,6 +19,11 @@ para ele. Nunca lê, copia ou move tokens.
 - A escolha da conta nunca cai sem aviso em outra conta: um nome que aponta para
   uma conta inexistente é erro.
 - Toda integração com o shell é opt-in.
+- Integração com editores: o mesmo executável serve o terminal, o Neovim (`claude-pm exec`)
+  e o VS Code, onde o `claude-pm` é o `claudeCode.claudeProcessWrapper` da extensão e
+  escolhe a conta pela pasta do workspace.
+- O `claude-pm` nunca edita arquivos de configuração de outras ferramentas (shell, VS Code):
+  ele imprime o trecho, o usuário aplica, e o `doctor` e o `uninstall` só informam.
 - O login fica separado por conta: o Claude Code guarda as credenciais dentro do
   `CLAUDE_CONFIG_DIR` de cada conta.
 - Um único script bash, compatível com o bash 3.2 (testado no CI do Linux com a

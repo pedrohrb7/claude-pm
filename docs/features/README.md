@@ -19,3 +19,4 @@ One folder per feature or technical change, named `<slug>/` (kebab-case, no date
 | Feature | Plan | Spec | Updated |
 | --- | --- | --- | --- |
 | [claude-pm-v1](claude-pm-v1/plan.md) | Implemented | [Implemented](claude-pm-v1/spec.md) | 2026-12-16 |
+| [editor-integration](editor-integration/plan.md) | Implemented | [Implemented](editor-integration/spec.md) | 2026-12-16 |
