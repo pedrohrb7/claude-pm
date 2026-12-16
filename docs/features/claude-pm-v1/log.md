@@ -282,3 +282,15 @@
 - **Approved scope:** `test/cases/doctor.sh` (asserção do aviso de pin inválido) e `test/cases/install.sh` (teste de regressão do C3), aprovados pelo usuário em 2026-12-15.
 - **Questões abertas para o primeiro push:** confirmar o SHA do `actions/checkout`; `gh release download` de um rascunho depende do fallback do `gh`; `${PATH/"$old"/"$dir"}` em `sandbox_without` depende da remoção de aspas na substituição no bash 3.2 (o job 3.2 mostra).
 - **Docs pending:** README/help: `adopt` também recusa `$HOME` e diretórios que contêm `~/.claude`; `pin` recusa `.claude-account` em symlink; `.claude-account` em symlink é ignorado com aviso.
+
+## Run 2026-12-16
+
+### Task 13 - Workflow de CI, imagem `bash:3.2` e release (partial)
+
+- **Files:** `.github/workflows/ci.yml`
+- **Decisions:** o primeiro push falhou na validação do GitHub (`The identifier 'test-bash-3.2' is invalid`: IDs de job não aceitam ponto). O ID do job passou a ser `test-bash-3_2`, com `name: test-bash-3.2`, então o nome do check no GitHub continua `test-bash-3.2` (é esse nome que uma proteção de branch exige). `release.needs` passou a `[lint, test, test-bash-3_2]`. Nenhum outro identificador inválido no workflow, numa leitura manual.
+- **Assumptions:** nenhuma.
+- **Approved scope:** nenhum.
+- **Migrations / env vars:** nenhuma.
+- **Docs pending:** a spec (seção 13, linha do job `release`) ainda mostra `needs: [lint, test, test-bash-3.2]`; o ID real é `test-bash-3_2`.
+- **Pendente:** um novo push precisa confirmar que o workflow é aceito e que os jobs passam.

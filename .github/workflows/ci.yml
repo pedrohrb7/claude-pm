@@ -43,7 +43,8 @@ jobs:
           CLAUDE_PM_TEST_STRICT: '1'
         run: bash test/run.sh
 
-  test-bash-3.2:
+  test-bash-3_2:
+    name: test-bash-3.2
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +55,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, test, test-bash-3.2]
+    needs: [lint, test, test-bash-3_2]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
